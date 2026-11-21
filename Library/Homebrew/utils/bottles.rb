@@ -20,10 +20,14 @@ module Utils
         when Tag
           tag
         else
-          @tag ||= T.let(Tag.new(
-                           system: HOMEBREW_SYSTEM.downcase.to_sym,
-                           arch:   HOMEBREW_PROCESSOR.downcase.to_sym,
-                         ), T.nilable(Tag))
+          return @tag if @tag
+
+          bottle_tag = Tag.new(
+            system: HOMEBREW_SYSTEM.downcase.to_sym,
+            arch:   HOMEBREW_PROCESSOR.downcase.to_sym,
+          )
+          @tag = T.let(bottle_tag, T.nilable(Tag))
+          bottle_tag
         end
       end
 
@@ -168,6 +172,8 @@ module Utils
 
     # Denotes the arch and OS of a bottle.
     class Tag
+      @all_archs_regex = T.let(nil, T.nilable(Regexp))
+
       sig { returns(Symbol) }
       attr_reader :system, :arch
 
@@ -175,13 +181,13 @@ module Utils
       def self.from_symbol(value)
         return new(system: :all, arch: :all) if value == :all
 
-        @all_archs_regex ||= T.let(begin
+        @all_archs_regex ||= begin
           all_archs = Hardware::CPU::ALL_ARCHS.map(&:to_s)
           /
             ^(?:(?<arch>#{Regexp.union(all_archs)})_)?
             (?<system>[\w.]+)$
           /x
-        end, T.nilable(Regexp))
+        end
         match = @all_archs_regex.match(value.to_s)
         system = match[:system] if match
         raise ArgumentError, "Invalid bottle tag symbol" if match.nil? || system.nil?
@@ -334,18 +340,27 @@ module Utils
       sig { returns(T.any(Symbol, String)) }
       attr_reader :cellar
 
-      sig { params(tag: Utils::Bottles::Tag, checksum: Checksum, cellar: T.any(Symbol, String)).void }
-      def initialize(tag:, checksum:, cellar:)
+      # The checksum of this bottle's own GitHub Packages manifest.
+      sig { returns(T.nilable(Checksum)) }
+      attr_reader :manifest_checksum
+
+      sig {
+        params(tag: Utils::Bottles::Tag, checksum: Checksum, cellar: T.any(Symbol, String),
+               manifest_checksum: T.nilable(Checksum)).void
+      }
+      def initialize(tag:, checksum:, cellar:, manifest_checksum: nil)
         @tag = tag
         @checksum = checksum
         @cellar = cellar
+        @manifest_checksum = manifest_checksum
       end
 
       sig { override.params(other: BasicObject).returns(T::Boolean) }
       def ==(other)
         case other
         when self.class
-          tag == other.tag && checksum == other.checksum && cellar == other.cellar
+          tag == other.tag && checksum == other.checksum && cellar == other.cellar &&
+            manifest_checksum == other.manifest_checksum
         else false
         end
       end
@@ -374,9 +389,12 @@ module Utils
       end
       alias eql? ==
 
-      sig { params(tag: Utils::Bottles::Tag, checksum: Checksum, cellar: T.any(Symbol, String)).void }
-      def add(tag, checksum:, cellar:)
-        spec = Utils::Bottles::TagSpecification.new(tag:, checksum:, cellar:)
+      sig {
+        params(tag: Utils::Bottles::Tag, checksum: Checksum, cellar: T.any(Symbol, String),
+               manifest_checksum: T.nilable(Checksum)).void
+      }
+      def add(tag, checksum:, cellar:, manifest_checksum: nil)
+        spec = Utils::Bottles::TagSpecification.new(tag:, checksum:, cellar:, manifest_checksum:)
         @tag_specs[tag] = spec
       end
 

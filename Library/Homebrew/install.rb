@@ -17,11 +17,14 @@ require "utils/output"
 require "utils/topological_hash"
 require "install/check"
 require "api/source_download"
+require "attestation"
 
 module Homebrew
   # Helper module for performing (pre-)install checks.
   module Install
     extend Utils::Output::Mixin
+
+    autoload :FetchResult, "install/fetch_result"
 
     DependencySummary = T.type_alias { T::Hash[Symbol, T::Array[VersionChange]] }
 
@@ -55,6 +58,8 @@ module Homebrew
       sig { void }
       def check_prefix; end
 
+      # Match FormulaInstaller's explicit typed flags without hiding defaults in an options hash.
+      # rubocop:disable Metrics/ParameterLists
       sig {
         params(formulae_to_install: T::Array[Formula], installed_on_request: T::Boolean,
                build_bottle: T::Boolean, force_bottle: T::Boolean,
@@ -96,7 +101,7 @@ module Homebrew
           FormulaInstaller.new(
             formula,
             options:                    build_options.used_options,
-            installed_on_request:,
+            installed_on_request:       installed_on_request || Tab.for_formula(formula).installed_on_request,
             build_bottle:,
             force_bottle:,
             bottle_arch:,
@@ -119,6 +124,7 @@ module Homebrew
           )
         end
       end
+      # rubocop:enable Metrics/ParameterLists
 
       sig {
         params(
@@ -138,7 +144,7 @@ module Homebrew
       )
         return formula_installers if formula_installers.empty?
 
-        download_queue = T.let(download_queue || Homebrew::DownloadQueue.new(pour: true), Homebrew::DownloadQueue)
+        download_queue ||= Homebrew::DownloadQueue.new(pour: true)
 
         begin
           valid_formula_installers = prelude_fetch_formulae(formula_installers, download_queue:)
@@ -152,6 +158,11 @@ module Homebrew
             next if step == :enqueue_fetch && !fetch_after_enqueue
 
             if step == :prelude
+              # List dependency attestations before `enqueue_fetch` starts the downloads that verify them.
+              dependencies = valid_formula_installers.reject(&:ignore_deps?).flat_map do |fi|
+                fi.compute_dependencies.map(&:to_formula)
+              end
+              Homebrew::Attestation.prefetch(dependencies)
               download_queue.fetch(only: Resource::BottleManifest, heading: "Downloading bottle manifests",
                                    allow_failures: true)
             else
@@ -219,6 +230,9 @@ module Homebrew
           fi.download_queue = download_queue
         end
 
+        # List attestations before the bottle downloads below start verifying them.
+        Homebrew::Attestation.prefetch(formula_installers.map(&:formula)) unless metadata_only
+
         # Only pass the keyword when limiting the fetch so mocks and
         # overrides expecting the historical no-argument call keep working.
         action = ->(fi) { metadata_only ? fi.prelude_fetch(metadata_only: true) : fi.prelude_fetch }
@@ -271,13 +285,21 @@ module Homebrew
 
       # Leave the cask downloads queued so the caller fetches them alongside
       # any formula bottles under one heading instead of draining them first.
-      sig { params(cask_installers: T::Array[Cask::Installer]).returns(T::Array[Cask::Installer]) }
-      def enqueue_cask_installers(cask_installers)
+      sig {
+        params(
+          cask_installers: T::Array[Cask::Installer],
+          failed_casks:    T::Array[Cask::Cask],
+        ).returns(T::Array[Cask::Installer])
+      }
+      def enqueue_cask_installers(cask_installers, failed_casks: [])
         cask_installers.select do |cask_installer|
           cask_installer.enqueue_downloads
           true
         rescue => e
-          ofail "#{cask_installer.cask}: #{e}"
+          failed_casks << cask_installer.cask if e.is_a?(Cask::CaskError)
+          ofail(
+            e.message.start_with?("#{cask_installer.cask}: ") ? e : "#{cask_installer.cask}: #{e}",
+          )
           false
         end
       end
@@ -329,48 +351,17 @@ module Homebrew
       end
 
       sig {
-        params(formula_installers: T::Array[FormulaInstaller], installed_on_request: T::Boolean,
-               build_bottle: T::Boolean, force_bottle: T::Boolean,
-               bottle_arch: T.nilable(String), ignore_deps: T::Boolean, only_deps: T::Boolean,
-               include_test_formulae: T::Array[String], build_from_source_formulae: T::Array[String],
-               cc: T.nilable(String), git: T::Boolean, interactive: T::Boolean, keep_tmp: T::Boolean,
-               debug_symbols: T::Boolean, force: T::Boolean, overwrite: T::Boolean, debug: T::Boolean,
-               quiet: T::Boolean, verbose: T::Boolean, dry_run: T::Boolean,
-               dry_run_action: String, skip_post_install: T::Boolean, skip_link: T::Boolean,
-               cleanup: T::Boolean).returns(T::Array[Formula])
+        params(formula_installers: T::Array[FormulaInstaller], verbose: T::Boolean, dry_run: T::Boolean,
+               dry_run_action: String, cleanup: T::Boolean).returns(T::Array[Formula])
       }
-      def install_formulae(
-        formula_installers,
-        installed_on_request: true,
-        build_bottle: false,
-        force_bottle: false,
-        bottle_arch: nil,
-        ignore_deps: false,
-        only_deps: false,
-        include_test_formulae: [],
-        build_from_source_formulae: [],
-        cc: nil,
-        git: false,
-        interactive: false,
-        keep_tmp: false,
-        debug_symbols: false,
-        force: false,
-        overwrite: false,
-        debug: false,
-        quiet: false,
-        verbose: false,
-        dry_run: false,
-        dry_run_action: "install",
-        skip_post_install: false,
-        skip_link: false,
-        cleanup: true
-      )
+      def install_formulae(formula_installers, verbose: false, dry_run: false, dry_run_action: "install",
+                           cleanup: true)
         return [] if formula_installers.empty?
 
         if dry_run
-          groups = formula_installers.reject(&:only_deps?).map(&:formula).group_by do |formula|
-            installed_version = Upgrade.installed_version(formula) if dry_run_action == "install"
-            if installed_version && installed_version != formula.pkg_version
+          groups = formula_installers.reject(&:only_deps?).group_by do |installer|
+            installed_version = Upgrade.installed_version(installer.formula) if dry_run_action == "install"
+            if installed_version && installed_version != installer.formula.pkg_version
               "upgrade"
             else
               dry_run_action
@@ -379,21 +370,28 @@ module Homebrew
           groups.keys.sort.each do |action|
             group = groups.fetch(action)
             ohai "Would #{action} #{Utils.pluralize("formula", group.count, include_count: true)}:"
-            puts Formatter.version_changes(group.map do |formula|
+            puts Formatter.version_changes(group.map do |installer|
+              formula = installer.formula
+              size = bottle_download_size(formula, debug: installer.debug?) if installer.pour_bottle?
               if action == "upgrade"
-                Upgrade.formula_version_change(formula)
+                Upgrade.formula_version_change(formula, size:)
               else
-                VersionChange.new(name: formula.full_specified_name, new_version: formula.pkg_version.to_s)
+                VersionChange.new(name: formula.full_specified_name, new_version: formula.pkg_version.to_s, size:)
               end
             end)
           end
 
-          formula_installers.each do |fi|
-            next if fi.ignore_deps?
+          formula_installers.each do |installer|
+            next if installer.ignore_deps?
 
-            print_dry_run_dependencies(fi.formula, fi.compute_dependencies) do |dependency|
+            print_dry_run_dependencies(installer.formula, installer.compute_dependencies) do |dependency|
               Upgrade.formula_version_change(dependency)
             end
+          end
+          source_builds = source_build_formulae(formula_installers)
+          if source_builds.any?
+            ohai source_build_heading(source_builds.count)
+            puts source_builds
           end
           return []
         end
@@ -410,6 +408,7 @@ module Homebrew
 
           Utils::Analytics.report_build_error(e)
           e.dump(verbose:)
+          puts
           Homebrew.failed = true
         rescue => e
           # Keep a single failed install (e.g. a bottle that fails to extract)
@@ -445,6 +444,46 @@ module Homebrew
         else
           print_dry_run_dependency_summary(summary, formula:)
         end
+      end
+
+      # The size of the bottle that would be downloaded for a formula, if known.
+      sig { params(formula: Formula, debug: T::Boolean).returns(T.nilable(String)) }
+      def bottle_download_size(formula, debug: false)
+        return if formula.local_bottle_path
+        return unless (bottle = formula.bottle)
+
+        bottle.fetch_tab(quiet: !debug)
+        return unless (download_size = bottle.bottle_size)
+
+        Formatter.disk_usage_readable(download_size.to_i)
+      rescue DownloadError, ChecksumMismatchError, Resource::BottleManifest::Error
+        nil
+      end
+
+      # The `homebrew/core` formulae, dependencies included, that would be
+      # built from source rather than poured from a bottle.
+      sig { params(formula_installers: T::Array[FormulaInstaller]).returns(T::Array[String]) }
+      def source_build_formulae(formula_installers)
+        formula_installers.flat_map do |installer|
+          formulae = if installer.ignore_deps?
+            [installer.formula]
+          else
+            dependencies = installer.compute_dependencies.map(&:to_formula)
+            installer.only_deps? ? dependencies : [installer.formula, *dependencies]
+          end
+          formulae.filter_map do |formula|
+            next unless formula.core_formula?
+            next if installer.install_bottle_for?(formula, installer.effective_build_options_for(formula))
+
+            formula.full_specified_name
+          end
+        end.uniq
+      end
+
+      sig { params(count: Integer, dry_run: T::Boolean).returns(String) }
+      def source_build_heading(count, dry_run: true)
+        "#{count} homebrew/core #{Utils.pluralize("formula", count)} " \
+          "#{dry_run ? "that would build" : "built"} from source"
       end
 
       sig { params(summary: DependencySummary, formula: T.nilable(Formula)).void }
@@ -717,39 +756,6 @@ module Homebrew
       def ask_input(action: "installation")
         Homebrew::Ask.confirm?(action:)
         nil
-      end
-
-      # Compute the total sizes (download and installed) for the given formulae.
-      sig { params(sized_formulae: T::Array[Formula], debug: T::Boolean).returns(T::Hash[Symbol, Integer]) }
-      def compute_total_sizes(sized_formulae, debug: false)
-        total_download_size  = 0
-        total_installed_size = 0
-
-        sized_formulae.each do |formula|
-          bottle = formula.bottle
-          next unless bottle
-
-          # Fetch additional bottle metadata (if necessary).
-          bottle.fetch_tab(quiet: !debug)
-
-          total_download_size  += bottle.bottle_size.to_i if bottle.bottle_size
-          total_installed_size += bottle.installed_size.to_i if bottle.installed_size
-        end
-
-        { download:  total_download_size,
-          installed: total_installed_size }
-      end
-
-      sig {
-        params(formulae_installer: T::Array[FormulaInstaller],
-               dependants:         Homebrew::Upgrade::Dependents).returns(T::Array[Formula])
-      }
-      def collect_dependencies(formulae_installer, dependants)
-        formulae_dependencies = formulae_installer.flat_map do |f|
-          [f.formula, f.compute_dependencies.flatten.grep(Dependency).flat_map(&:to_formula)]
-        end.flatten.uniq
-        formulae_dependencies.concat(dependants.upgradeable) if dependants.upgradeable
-        formulae_dependencies.uniq
       end
     end
   end

@@ -20,30 +20,29 @@ module Homebrew
       tap:  "tap dependencies",
     }.freeze, T::Hash[Symbol, String])
 
-    BUNDLE_DISABLE_ENVS = T.let(
-      {
-        cleanup: [BUNDLE_CORE_TYPES, Homebrew::Bundle.extensions.select(&:cleanup_supported?).to_h do |extension|
-          [extension.type, extension.banner_name]
-        end],
-        dump:    [BUNDLE_CORE_TYPES, Homebrew::Bundle.extensions.select(&:dump_disable_supported?).to_h do |extension|
-          [extension.type, extension.banner_name]
-        end],
-      }.flat_map do |command, type_descriptions|
-        type_descriptions.reduce(&:merge).map do |type, description|
-          verb = (command == :cleanup) ? "clean up" : "dump"
-          [
-            :"HOMEBREW_BUNDLE_#{command.upcase}_NO_#{type.to_s.upcase}",
-            {
-              description: "If set, `brew bundle #{command}` will not #{verb} #{description}.",
-              boolean:     true,
-            },
-          ]
-        end
-      end.sort.to_h.freeze,
-      T::Hash[Symbol, T::Hash[Symbol, T.untyped]],
-    )
+    bundle_disable_envs = {
+      cleanup: [BUNDLE_CORE_TYPES, Homebrew::Bundle.extensions.select(&:cleanup_supported?).to_h do |extension|
+        [extension.type, extension.banner_name]
+      end],
+      dump:    [BUNDLE_CORE_TYPES, Homebrew::Bundle.extensions.select(&:dump_disable_supported?).to_h do |extension|
+        [extension.type, extension.banner_name]
+      end],
+    }.flat_map do |command, type_descriptions|
+      type_descriptions.reduce(&:merge).map do |type, description|
+        verb = (command == :cleanup) ? "clean up" : "dump"
+        [
+          :"HOMEBREW_BUNDLE_#{command.upcase}_NO_#{type.to_s.upcase}",
+          {
+            description: "If set, `brew bundle #{command}` will not #{verb} #{description}.",
+            boolean:     true,
+          },
+        ]
+      end
+    end.sort.to_h
+    BUNDLE_DISABLE_ENVS = T.let(bundle_disable_envs.freeze, T::Hash[Symbol, T::Hash[Symbol, T.untyped]])
 
-    ENVS = T.let({
+    # Keep environment-variable defaults and documentation together in one registry.
+    envs = { # rubocop:disable Metrics/CollectionLiteralLength
       HOMEBREW_ALLOWED_TAPS:                     {
         description: "A space-separated list of taps. Homebrew will refuse to install a " \
                      "formula unless it and all of its dependencies are in an official tap " \
@@ -406,12 +405,9 @@ module Homebrew
         odeprecated: true,
       },
       HOMEBREW_FORBID_PACKAGES_FROM_PATHS:       {
-        description:  "If set, Homebrew will refuse to read formulae or casks provided from file paths, " \
-                      "e.g. `brew install ./package.rb`.",
-        boolean:      :set,
-        default_text: "true unless `$HOMEBREW_DEVELOPER` is set.",
-        # Keep in sync with forbid_packages_from_paths? below.
-        default:      -> { ENV["HOMEBREW_TESTS"].blank? && ENV["HOMEBREW_DEVELOPER"].blank? },
+        description: "No-op. Loading formulae and casks from paths is always disabled.",
+        boolean:     :set,
+        default:     true,
       },
       HOMEBREW_FORCE_API_AUTO_UPDATE:            {
         description: "If set, update the Homebrew API formula or cask data even if " \
@@ -822,9 +818,11 @@ module Homebrew
         description: "A comma-separated list of hostnames and domain names excluded " \
                      "from proxying by `curl`(1), `git`(1) and `svn`(1) when downloading through Homebrew.",
       },
-    }.freeze, T::Hash[Symbol, T::Hash[Symbol, T.untyped]])
+    }
+    ENVS = T.let(envs.freeze, T::Hash[Symbol, T::Hash[Symbol, T.untyped]])
 
-    ANALYTICS_VARIABLES = T.let((ENVS.keys - [:HOMEBREW_NO_ANALYTICS]).freeze, T::Array[Symbol])
+    analytics_variables = ENVS.keys - [:HOMEBREW_NO_ANALYTICS]
+    ANALYTICS_VARIABLES = T.let(analytics_variables.freeze, T::Array[Symbol])
 
     sig { params(env: Symbol, hash: T::Hash[Symbol, T.untyped]).returns(String) }
     def env_method_name(env, hash)
@@ -1038,15 +1036,7 @@ module Homebrew
 
     sig { returns(T::Boolean) }
     def forbid_packages_from_paths?
-      # Undocumented opt-out for internal use.
-      return false if ENV["HOMEBREW_INTERNAL_ALLOW_PACKAGES_FROM_PATHS"].present?
-
-      return true if ENV["HOMEBREW_FORBID_PACKAGES_FROM_PATHS"].present?
-
-      # Provide an opt-out for tests and developers.
-      # Our testing framework installs formulae from file paths all over the place.
-      # Keep in sync with the HOMEBREW_FORBID_PACKAGES_FROM_PATHS default above.
-      ENV["HOMEBREW_TESTS"].blank? && ENV["HOMEBREW_DEVELOPER"].blank?
+      true
     end
 
     sig { returns(T::Boolean) }

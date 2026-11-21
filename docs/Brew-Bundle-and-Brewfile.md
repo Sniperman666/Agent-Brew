@@ -81,6 +81,7 @@ flatpak "org.godotengine.Godot", remote: "flathub-beta", url: "https://dl.flathu
 flatpak "io.github.dvlv.boxbuddyrs", remote: "flathub-beta"
 ```
 
+WinGet discovery in WSL requires Windows PowerShell 5.1 (`powershell.exe`) and `wslpath`.
 WinGet installs run with installer interactivity disabled. If WinGet reports that elevation is required, `brew bundle` retries through Windows UAC.
 
 uv tools use the installed `python` or `python@` formula with the highest major/minor Python version, including keg-only versions.
@@ -133,6 +134,8 @@ You can do this with `brew bundle dump --global --force` to write to e.g. `~/.Br
 ```console
 brew bundle dump --global --force
 ```
+
+If package discovery fails, `brew bundle dump` stops without writing a `Brewfile`, even with `--force`.
 
 By default, the generated `Brewfile` also contains descriptions of each of the packages:
 
@@ -276,12 +279,12 @@ It's also got the same backbone as `brew bundle exec` so the same arguments (e.g
 
 ### `brew bundle upgrade` and `HOMEBREW_BUNDLE_NO_UPGRADE=1`
 
-By default, `brew bundle` will attempt to upgrade all software.
-You can disable this behaviour by passing `--no-upgrade` or with `export HOMEBREW_BUNDLE_NO_UPGRADE=1` in your environment.
+By default, `brew bundle` will attempt to upgrade packages where supported.
+You can disable upgrades by passing `--no-upgrade` or by setting `HOMEBREW_BUNDLE_NO_UPGRADE=1` in your environment.
 
-This only skips `brew upgrade`. It does not pin versions or add lock file support.
+This does not pin versions or add lock file support.
 
-If you do this, you can upgrade everything with:
+If you do this, you can request upgrades with:
 
 ```console
 brew bundle upgrade
@@ -352,6 +355,11 @@ cask "firefox", args: { appdir: "~/my-apps/Applications" }
 # to the latest version even if already installed.
 # This is used to force an upgrade in software that would typically update itself.
 cask "opera", greedy: true
+
+# Runs `brew install --cask google-chrome` only if it is not installed, then `brew pin --cask google-chrome`,
+# so neither `brew bundle` nor `brew upgrade` upgrades it afterwards; `brew unpin` undoes it.
+# This works on `brew` and `cask` entries. Casks with `auto_updates true` still update themselves.
+cask "google-chrome", pin: true
 
 # Runs `brew install --cask java` only if '/usr/libexec/java_home --failfast` fails (i.e there is no Java)
 # Note: `brew bundle list` will not output `java` if this `system` command succeeds and

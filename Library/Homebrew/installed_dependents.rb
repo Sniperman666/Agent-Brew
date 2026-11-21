@@ -17,13 +17,17 @@ module InstalledDependents
   #
   # Note that nil will be returned if the only installed dependents of the
   # passed kegs are other kegs in the array or casks present in the casks
-  # parameter.
+  # parameter, or formulae excluded from the formulae parameter.
   #
   # For efficiency, we don't bother trying to get complete data.
   sig {
-    params(kegs: T::Array[Keg], casks: T::Array[Cask::Cask]).returns(T.nilable([T::Array[Keg], T::Array[String]]))
+    params(
+      kegs:     T::Array[Keg],
+      casks:    T::Array[Cask::Cask],
+      formulae: T::Array[Formula],
+    ).returns(T.nilable([T::Array[Keg], T::Array[String]]))
   }
-  def find_some_installed_dependents(kegs, casks: [])
+  def find_some_installed_dependents(kegs, casks: [], formulae: Formula.installed)
     keg_names = kegs.select(&:optlinked?).map(&:name)
     keg_formulae = []
     kegs_by_source = kegs.group_by do |keg|
@@ -42,26 +46,52 @@ module InstalledDependents
     all_dependents = []
 
     # Don't include dependencies of kegs that were in the given array.
-    dependents_to_check = (Formula.installed - keg_formulae) + (Cask::Caskroom.casks - casks)
+    dependents_to_check = (formulae - keg_formulae) + (Cask::Caskroom.casks - casks)
 
     dependents_to_check.each do |dependent|
-      required = case dependent
+      required_kegs = case dependent
       when Formula
-        dependent.missing_dependencies(hide: keg_names).filter_map do |d|
-          d.to_installed_formula
-        rescue FormulaUnavailableError
-          nil
+        dependent.missing_dependencies(hide: keg_names).flat_map do |d|
+          formula = begin
+            d.to_installed_formula
+          rescue FormulaUnavailableError
+            next []
+          rescue Homebrew::UntrustedTapError, TapFormulaAmbiguityError => e
+            loaders = begin
+              if e.is_a?(TapFormulaAmbiguityError)
+                e.loaders
+              else
+                [Formulary.loader_for(d.name, warn: false)]
+              end
+            rescue TapFormulaAmbiguityError => ambiguity
+              ambiguity.loaders
+            end
+            matching_kegs = loaders.filter_map do |loader|
+              kegs_by_source[[loader.name, loader.tap]]&.max_by(&:scheme_and_version)
+            end
+            if matching_kegs.empty?
+              fallback_names = [Utils.name_from_full_name(d.name)]
+              fallback_names.concat(loaders.map { |loader| Utils.name_from_full_name(loader.name) })
+              known_taps = loaders.filter_map(&:tap)
+              dependency_tap = d.tap
+              known_taps << dependency_tap if dependency_tap
+              matching_kegs = kegs_by_source.filter_map do |(name, tap), source_kegs|
+                next unless fallback_names.include?(name)
+                next if tap && known_taps.any? && known_taps.exclude?(tap)
+
+                source_kegs.max_by(&:scheme_and_version)
+              end
+            end
+            next matching_kegs
+          end
+          f_kegs = kegs_by_source[[formula.name, formula.tap]]
+          [f_kegs&.max_by(&:scheme_and_version)].compact
         end
       when Cask::Cask
         # When checking for cask dependents, we don't care about missing or non-runtime dependencies
-        CaskDependent.new(dependent).runtime_dependencies.map(&:to_installed_formula)
-      end
-
-      required_kegs = required.filter_map do |f|
-        f_kegs = kegs_by_source[[f.name, f.tap]]
-        next unless f_kegs
-
-        f_kegs.max_by(&:scheme_and_version)
+        CaskDependent.new(dependent).runtime_dependencies.map(&:to_installed_formula).filter_map do |f|
+          kegs_by_source[[f.name, f.tap]]&.max_by(&:scheme_and_version)
+        end
       end
 
       next if required_kegs.empty?

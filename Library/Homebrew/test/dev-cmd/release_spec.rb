@@ -8,6 +8,90 @@ RSpec.describe Homebrew::DevCmd::Release do
   it_behaves_like "parseable arguments"
 
   describe "#run" do
+    before do
+      allow(SystemCommand).to receive(:safe_system)
+    end
+
+    test_each(["--major", "--minor", nil].product([true, false])) do |version_flag, has_sponsors|
+      it "reads release sponsors #{has_sponsors} from origin/main for #{version_flag.inspect} blog notes" do
+        readme = mktmpdir/"README.md"
+        stub_const("HOMEBREW_REPOSITORY", readme.dirname)
+        readme.write <<~'MARKDOWN'
+          [![Infrastructure](https://example.com/infrastructure.png)](https://example.com)
+          Homebrew is generously supported by Named Sponsor and many others.
+          <!-- release-sponsors -->
+          [![Top One](https://example.com/one.png)](https://example.com/one)
+          [![Top \[Two\] \\](https://example.com/two.png)](https://example.com/two)
+          <!-- /release-sponsors -->
+        MARKDOWN
+        readme.write readme.read.gsub(/^\[!\[Top.*\n/, "") unless has_sponsors
+        allow(Utils).to receive(:safe_popen_read).with(
+          "git", "-C", HOMEBREW_REPOSITORY, "show", "origin/main:README.md"
+        ).and_return(readme.read)
+        readme.write <<~MARKDOWN
+          <!-- release-sponsors -->
+          [![Local Sponsor](https://example.com/local.png)](https://example.com/local)
+          <!-- /release-sponsors -->
+        MARKDOWN
+        allow(Homebrew::EnvConfig).to receive(:no_auto_update?).and_return(false)
+        allow(GitHub).to receive_messages(
+          issues:                 [],
+          get_latest_release:     { "tag_name" => "1.2.3" },
+          get_release:            { "published_at" => "2020-01-01" },
+          generate_release_notes: { "body" => "* A change by @contributor in https://example.com/pr" },
+        )
+
+        expected = <<~'MARKDOWN'
+          - [A change](https://example.com/pr)
+
+          Thanks to our top sponsors, Top One and Top \[Two\] \\, for supporting Homebrew.
+        MARKDOWN
+        if version_flag && has_sponsors
+          expect { described_class.new([version_flag]).run }.to output(/#{Regexp.escape(expected)}/).to_stdout
+        else
+          expect do
+            described_class.new([version_flag].compact).run
+          end.not_to output(/Thanks to our top sponsors/).to_stdout
+        end
+      end
+    end
+
+    test_each([
+      ["--major", false, [:fetch, :notes, :sponsors, :notes]],
+      ["--minor", false, [:fetch, :notes, :sponsors, :notes]],
+      [nil, false, [:notes]],
+      [nil, true, [:fetch, :notes]],
+    ]) do |version_flag, no_auto_update, expected_events|
+      it "refreshes origin before notes for #{version_flag.inspect} with no auto-update #{no_auto_update}" do
+        events = []
+        command = described_class.new([version_flag].compact)
+        allow(command).to receive_messages(puts: nil, opoo: nil, ohai: nil)
+        allow(Homebrew::EnvConfig).to receive(:no_auto_update?).and_return(no_auto_update)
+        allow(SystemCommand).to receive(:safe_system).with(
+          "git", "-C", HOMEBREW_REPOSITORY, "fetch", "origin"
+        ) { events << :fetch }
+        allow(GitHub).to receive_messages(
+          issues:             [],
+          get_latest_release: { "tag_name" => "1.2.3" },
+          get_release:        { "published_at" => "2020-01-01" },
+        )
+        allow(GitHub).to receive(:generate_release_notes) do
+          events << :notes
+          { "body" => "Release notes" }
+        end
+        allow(Utils).to receive(:safe_popen_read).with(
+          "git", "-C", HOMEBREW_REPOSITORY, "show", "origin/main:README.md"
+        ) do
+          events << :sponsors
+          ""
+        end
+
+        command.run
+
+        expect(events).to eq(expected_events)
+      end
+    end
+
     it "requires an up-to-date origin/main before triggering the release workflow" do
       command = described_class.new(["--force"])
 
@@ -60,6 +144,65 @@ RSpec.describe Homebrew::DevCmd::Release do
       expect { command.run }
         .to raise_error(SystemExit)
         .and output(%r{pull/54321}).to_stderr
+    end
+  end
+
+  describe "#wait_for_release_workflow" do
+    let(:command) { described_class.new([]) }
+    let(:dispatch_time) { Time.utc(2026, 11, 15) }
+    let(:workflow_run) do
+      { "head_sha" => "release-sha", "created_at" => dispatch_time.iso8601,
+        "status" => "completed", "conclusion" => "success", "html_url" => "https://example.com/run" }
+    end
+
+    before do
+      allow(command).to receive(:sleep)
+      allow(GitHub::API).to receive(:open_rest)
+        .with("#{GitHub::API_URL}/repos/Homebrew/brew/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=5")
+        .and_return({ "workflow_runs" => [workflow_run] })
+    end
+
+    it "ignores runs for other commits or before dispatch" do
+      allow(GitHub::API).to receive(:open_rest).and_return({
+        "workflow_runs" => [workflow_run.merge("head_sha" => "other-sha", "conclusion" => "failure"),
+                            workflow_run.merge("created_at" => (dispatch_time - 1).iso8601,
+                                               "conclusion" => "failure"),
+                            workflow_run],
+      })
+
+      expect(command.wait_for_release_workflow("release.yml", "release-sha", dispatch_time)).to eq("success")
+    end
+
+    it "waits longer for the first poll and stops after completion" do
+      sleeps = []
+      allow(command).to receive(:sleep) { |seconds| sleeps << seconds }
+      allow(GitHub::API).to receive(:open_rest).and_return(
+        { "workflow_runs" => [workflow_run.merge("status" => "in_progress")] },
+        { "workflow_runs" => [workflow_run] },
+      )
+
+      command.wait_for_release_workflow("release.yml", "release-sha", dispatch_time)
+
+      expect(sleeps).to eq([15, 5])
+    end
+
+    it "returns no conclusion when the workflow never completes" do
+      polls = 0
+      allow(GitHub::API).to receive(:open_rest) do
+        polls += 1
+        { "workflow_runs" => [workflow_run.merge("status" => "in_progress")] }
+      end
+
+      conclusion = command.wait_for_release_workflow("release.yml", "release-sha", dispatch_time)
+
+      expect([conclusion, polls]).to eq([nil, 180])
+    end
+
+    it "fails when no matching workflow run exists" do
+      allow(GitHub::API).to receive(:open_rest).and_return({ "workflow_runs" => [] })
+
+      expect { command.wait_for_release_workflow("release.yml", "release-sha", dispatch_time) }
+        .to raise_error(SystemExit).and output(/Unable to find workflow for commit: release-sha!/).to_stderr
     end
   end
 

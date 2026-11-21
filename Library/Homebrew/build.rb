@@ -93,37 +93,28 @@ class Build
 
     ENV.activate_extensions!(env: args.env)
 
-    if Superenv.enabled_for?(args.env)
+    superenv_enabled = Superenv.enabled_for?(args.env)
+    if superenv_enabled
       superenv = ENV
       superenv.keg_only_deps = keg_only_deps
       superenv.deps = formula_deps
       superenv.run_time_deps = run_time_deps
-      ENV.setup_build_environment(
-        formula:,
-        cc:            args.cc,
-        build_bottle:  args.build_bottle?,
-        bottle_arch:   args.bottle_arch,
-        debug_symbols: args.debug_symbols?,
-      )
-      reqs.each do |req|
-        req.modify_build_environment(
-          env: args.env, cc: args.cc, build_bottle: args.build_bottle?, bottle_arch: args.bottle_arch,
-        )
-      end
-    else
-      ENV.setup_build_environment(
-        formula:,
-        cc:            args.cc,
-        build_bottle:  args.build_bottle?,
-        bottle_arch:   args.bottle_arch,
-        debug_symbols: args.debug_symbols?,
-      )
-      reqs.each do |req|
-        req.modify_build_environment(
-          env: args.env, cc: args.cc, build_bottle: args.build_bottle?, bottle_arch: args.bottle_arch,
-        )
-      end
+    end
 
+    ENV.setup_build_environment(
+      formula:,
+      cc:            args.cc,
+      build_bottle:  args.build_bottle?,
+      bottle_arch:   args.bottle_arch,
+      debug_symbols: args.debug_symbols?,
+    )
+    reqs.each do |req|
+      req.modify_build_environment(
+        env: args.env, cc: args.cc, build_bottle: args.build_bottle?, bottle_arch: args.bottle_arch,
+      )
+    end
+
+    unless superenv_enabled
       keg_only_deps.each do |dep|
         ENV.prepend_path "PATH", dep.opt_bin.to_s
         ENV.prepend_path "PKG_CONFIG_PATH", "#{dep.opt_lib}/pkgconfig"
@@ -213,10 +204,6 @@ class Build
             Utils::Shell.interactive(formula)
           else
             formula.prefix.mkpath
-            formula.logs.mkpath
-
-            (formula.logs/"00.options.out").write \
-              "#{formula.full_name} #{formula.build.used_options.sort.join(" ")}".strip
 
             Pathname.activate_extensions!
             formula.install
@@ -291,25 +278,22 @@ class Build
 end
 
 begin
-  # Undocumented opt-out for internal use.
-  # We need to allow formulae from paths here due to how we pass them through.
-  ENV["HOMEBREW_INTERNAL_ALLOW_PACKAGES_FROM_PATHS"] = "1"
-
-  formula_path = ARGV.first
-  args = Homebrew::Cmd::InstallCmd.new.args
-  Context.current = args.context
-
   error_pipe = Utils.forked_child_error_pipe
-
-  trap("INT", old_trap)
-
-  if formula_path&.end_with?(".json")
+  formula_path = ARGV.fetch(0)
+  if formula_path.end_with?(".json")
     raise "build.rb received an API JSON file as the formula path: #{formula_path}. " \
           "This usually means the formula source was not downloaded from the API. " \
           "Try clearing the cache: rm -rf $(brew --cache)/api-source"
   end
 
-  formula = args.named.to_formulae.fetch(0)
+  spec = ARGV.include?("--HEAD") ? :head : :stable
+  # The parent passes the selected formula source, never a dependency name.
+  formula = Formulary.from_path(formula_path, spec, flags: ARGV.grep(/^--/))
+  args = Homebrew::Cmd::InstallCmd.new(formula:).args
+  Context.current = args.context
+
+  trap("INT", old_trap)
+
   options = Options.create(args.flags_only)
   build   = Build.new(formula, options, args:)
 

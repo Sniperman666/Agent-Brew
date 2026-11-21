@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 RSpec.describe Cask::Artifact::App, :cask do
-  let(:cask) { Cask::CaskLoader.load(cask_path("local-caffeine")) }
+  let(:cask) { Cask::CaskLoader.from_path(cask_path("local-caffeine")) }
   let(:command) { NeverSudoSystemCommand }
   let(:adopt) { false }
   let(:force) { false }
@@ -55,10 +55,14 @@ RSpec.describe Cask::Artifact::App, :cask do
       end
 
       test_each([["0755", false], ["755", false], ["0755", true]]) do |mode, native|
-        it "prepares mode #{mode} before installing the app (native sandbox: #{native})" do
+        it "prepares mode #{mode} before installing the app (native sandbox: #{native})", needs_sandbox: native do
           if native
+            allow(Sandbox).to receive(:available?).and_call_original
+            skip "Sandbox is not available." unless Sandbox.available?
             skip "Nested sandboxing is not supported." if Sandbox.nested_sandbox?
 
+            (HOMEBREW_PREFIX/"bin").mkpath
+            FileUtils.touch HOMEBREW_PREFIX/"bin/brew"
             allow(Sandbox).to receive(:new).and_call_original
             allow(Sandbox).to receive(:with_preserved_brew_file).and_call_original
           end
@@ -308,56 +312,54 @@ RSpec.describe Cask::Artifact::App, :cask do
       describe "given the adopt option" do
         let(:adopt) { true }
 
-        describe "when the target compares different from the source" do
-          describe "when the cask does not auto_updates" do
-            it "avoids clobbering the existing app if brew manages updates" do
-              stdout = <<~EOS
-                ==> Adopting existing App at '#{target_path}'
-              EOS
+        describe "when the cask does not auto_updates" do
+          it "avoids clobbering the existing app if brew manages updates" do
+            stdout = <<~EOS
+              ==> Adopting existing App at '#{target_path}'
+            EOS
 
-              expect { install_phase }
-                .to output(stdout).to_stdout
-                .and raise_error(
-                  Cask::CaskError,
-                  "It seems the existing App is different from the one being installed.",
-                )
+            expect { install_phase }
+              .to output(stdout).to_stdout
+              .and raise_error(
+                Cask::CaskError,
+                "It seems the existing App is different from the one being installed.",
+              )
 
-              expect(source_path).to be_a_directory
-              expect(target_path).to be_a_directory
-              expect(File.identical?(source_path, target_path)).to be false
+            expect(source_path).to be_a_directory
+            expect(target_path).to be_a_directory
+            expect(File.identical?(source_path, target_path)).to be false
 
-              contents_path = target_path.join("Contents/Info.plist")
-              expect(contents_path).not_to exist
-            end
+            contents_path = target_path.join("Contents/Info.plist")
+            expect(contents_path).not_to exist
+          end
+        end
+
+        describe "when the cask auto_updates" do
+          before do
+            target_path.delete
+            FileUtils.cp_r source_path, target_path
+            File.write(target_path.join("Contents/Info.plist"), "different")
           end
 
-          describe "when the cask auto_updates" do
-            before do
-              target_path.delete
-              FileUtils.cp_r source_path, target_path
-              File.write(target_path.join("Contents/Info.plist"), "different")
-            end
+          let(:auto_updates) { true }
 
-            let(:auto_updates) { true }
+          it "adopts the existing app" do
+            stdout = <<~EOS
+              ==> Adopting existing App at '#{target_path}'
+            EOS
 
-            it "adopts the existing app" do
-              stdout = <<~EOS
-                ==> Adopting existing App at '#{target_path}'
-              EOS
+            stderr = ""
 
-              stderr = ""
+            expect { install_phase }
+              .to output(stdout).to_stdout
+              .and output(stderr).to_stderr
 
-              expect { install_phase }
-                .to output(stdout).to_stdout
-                .and output(stderr).to_stderr
+            expect(source_path).to be_a_symlink
+            expect(target_path).to be_a_directory
 
-              expect(source_path).to be_a_symlink
-              expect(target_path).to be_a_directory
-
-              contents_path = target_path.join("Contents/Info.plist")
-              expect(contents_path).to exist
-              expect(File.read(contents_path)).to eq("different")
-            end
+            contents_path = target_path.join("Contents/Info.plist")
+            expect(contents_path).to exist
+            expect(File.read(contents_path)).to eq("different")
           end
         end
 
@@ -625,7 +627,7 @@ RSpec.describe Cask::Artifact::App, :cask do
     end
 
     describe "when quarantine support is unavailable" do
-      it "reinstalls into the reused directory without copying xattrs" do
+      it "reinstalls into the reused directory without copying xattrs", :needs_macos do
         allow(Cask::Quarantine).to receive(:available?).and_return(false)
         expect(MacOS::FFI).not_to receive(:copy_xattrs)
 

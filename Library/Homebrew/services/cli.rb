@@ -41,7 +41,8 @@ module Homebrew
                                        "--no-pager",
                                        "--no-legend")
         end.chomp.split("\n").filter_map do |svc|
-          svc[/(?:homebrew(?>\.mxcl)?|sh\.brew)\.[\w+-.@]+/]&.delete_suffix(".service")
+          svc[/(?:homebrew(?>\.mxcl)?|sh\.brew)\.#{HOMEBREW_PACKAGE_NAME_REGEX.source}(?=\s|\z)/o]
+            &.delete_suffix(".service")
         end
       end
 
@@ -261,26 +262,15 @@ module Homebrew
 
           if System.systemctl?
             loaded_service_names.each do |service_name|
-              if keep
-                if service.timed?
-                  systemctl_stop_results << System::Systemctl.quiet_run(
-                    *systemctl_args, "stop", "#{service_name}.timer"
-                  )
-                end
-                systemctl_stop_results << System::Systemctl.quiet_run(*systemctl_args, "stop", service_name)
-              elsif service.timed?
-                timer_name = "#{service_name}.timer"
-                result = System::Systemctl.quiet_run(*systemctl_args, "disable", "--now", timer_name)
+              unit_names = [service_name]
+              unit_names.unshift("#{service_name}.timer") if service.timed?
+              unit_names.each do |unit_name|
+                result = System::Systemctl.quiet_run(*systemctl_args, *(keep ? ["stop"] : ["disable", "--now"]),
+                                                     unit_name)
                 systemctl_stop_results << result
-                disabled_units << timer_name if result
+                next if keep || !result
 
-                result = System::Systemctl.quiet_run(*systemctl_args, "disable", "--now", service_name)
-                systemctl_stop_results << result
-                disabled_units << "#{service_name}.service" if result
-              else
-                result = System::Systemctl.quiet_run(*systemctl_args, "disable", "--now", service_name)
-                systemctl_stop_results << result
-                disabled_units << "#{service_name}.service" if result
+                disabled_units << ((unit_name == service_name) ? "#{service_name}.service" : unit_name)
               end
             end
           elsif System.launchctl?
@@ -384,7 +374,7 @@ module Homebrew
         end
       end
 
-      # protections to avoid users editing root services
+      # Transfer ownership of selected root service paths.
       sig { params(service: Services::FormulaWrapper).returns(T::Boolean) }
       def self.take_root_ownership?(service)
         return false unless System.root?
@@ -446,6 +436,8 @@ module Homebrew
             #{root_paths.join("\n  ")}
           This will require manual removal of these paths using `sudo rm` on
           brew upgrade/reinstall/uninstall.
+          Root services will run Homebrew-installed software as root by default. Only use
+          root services if you trust all users who can write to your Homebrew installation.
         EOS
         chown "root", group, root_paths
         chmod "+t", root_paths
@@ -483,7 +475,10 @@ module Homebrew
       sig { params(service: Services::FormulaWrapper, file: T.nilable(Pathname), enable: T::Boolean).void }
       def self.service_load(service, file, enable:)
         if System.root? && !service.service_startup? && !sudo_service_user
-          opoo "`#{service.name}` must be run as non-root to start at user login!"
+          opoo <<~EOS
+            `#{service.name}` must be run as non-root to start at user login!
+            The service will run as root unless configured otherwise.
+          EOS
         elsif !System.root? && service.service_startup?
           opoo "`#{service.name}` must be run as root to start at system startup!"
         end

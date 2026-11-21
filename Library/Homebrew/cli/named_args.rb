@@ -110,12 +110,10 @@ module Homebrew
           {}, T.nilable(T::Hash[[T.nilable(Symbol), T.nilable(Symbol)],
                                 [T::Array[T.any(Formula, Keg)], T::Array[Cask::Cask]]])
         )
+        partitioned = to_formulae_and_casks(only:, method:).partition { |o| o.is_a?(Formula) || o.is_a?(Keg) }
+                                                           .map(&:freeze).freeze
         @to_formulae_to_casks[[method, only]] =
-          T.cast(
-            to_formulae_and_casks(only:, method:).partition { |o| o.is_a?(Formula) || o.is_a?(Keg) }
-                    .map(&:freeze).freeze,
-            [T::Array[T.any(Formula, Keg)], T::Array[Cask::Cask]],
-          )
+          T.cast(partitioned, [T::Array[T.any(Formula, Keg)], T::Array[Cask::Cask]])
       end
 
       # Returns formulae and casks after validating that a tap is present for each of them.
@@ -166,10 +164,10 @@ module Homebrew
 
       sig { params(uniq: T::Boolean).returns(T::Array[Formula]) }
       def to_resolved_formulae(uniq: true)
-        @to_resolved_formulae ||= T.let(
-          to_formulae_and_casks(only: :formula, method: :resolve, uniq:).freeze,
-          T.nilable(T::Array[T.any(Formula, Keg, Cask::Cask)]),
-        )
+        unless @to_resolved_formulae
+          formulae = to_formulae_and_casks(only: :formula, method: :resolve, uniq:).freeze
+          @to_resolved_formulae = T.let(formulae, T.nilable(T::Array[T.any(Formula, Keg, Cask::Cask)]))
+        end
         T.cast(@to_resolved_formulae, T::Array[Formula])
       end
 
@@ -237,47 +235,17 @@ module Homebrew
 
       sig { returns(T::Array[Keg]) }
       def to_default_kegs
-        require "missing_formula"
-
-        @to_default_kegs ||= T.let(begin
-          to_formulae_and_casks(only: :formula, method: :default_kegs).freeze
-        rescue NoSuchKegError => e
-          if (reason = MissingFormula.suggest_command(e.name, "uninstall"))
-            $stderr.puts reason
-          end
-          raise e
-        end, T.nilable(T::Array[T.any(Formula, Keg, Cask::Cask)]))
-        T.cast(@to_default_kegs, T::Array[Keg])
+        @to_default_kegs ||= T.let(formula_kegs(:default_kegs), T.nilable(T::Array[Keg]))
       end
 
       sig { returns(T::Array[Keg]) }
       def to_latest_kegs
-        require "missing_formula"
-
-        @to_latest_kegs ||= T.let(begin
-          to_formulae_and_casks(only: :formula, method: :latest_kegs).freeze
-        rescue NoSuchKegError => e
-          if (reason = MissingFormula.suggest_command(e.name, "uninstall"))
-            $stderr.puts reason
-          end
-          raise e
-        end, T.nilable(T::Array[T.any(Formula, Keg, Cask::Cask)]))
-        T.cast(@to_latest_kegs, T::Array[Keg])
+        @to_latest_kegs ||= T.let(formula_kegs(:latest_kegs), T.nilable(T::Array[Keg]))
       end
 
       sig { returns(T::Array[Keg]) }
       def to_kegs
-        require "missing_formula"
-
-        @to_kegs ||= T.let(begin
-          to_formulae_and_casks(only: :formula, method: :kegs).freeze
-        rescue NoSuchKegError => e
-          if (reason = MissingFormula.suggest_command(e.name, "uninstall"))
-            $stderr.puts reason
-          end
-          raise e
-        end, T.nilable(T::Array[T.any(Formula, Keg, Cask::Cask)]))
-        T.cast(@to_kegs, T::Array[Keg])
+        @to_kegs ||= T.let(formula_kegs(:kegs), T.nilable(T::Array[Keg]))
       end
 
       sig {
@@ -296,24 +264,32 @@ module Homebrew
             ],
           ),
         )
-        @to_kegs_to_casks[key] ||= T.cast(
-          to_formulae_and_casks(only:, ignore_unavailable:, method:)
-            .partition { |o| o.is_a?(Keg) }
-            .map(&:freeze).freeze,
-          [T::Array[Keg], T::Array[Cask::Cask]],
-        )
+        @to_kegs_to_casks[key] ||= begin
+          partitioned = to_formulae_and_casks(only:, ignore_unavailable:, method:)
+                        .partition { |o| o.is_a?(Keg) }
+                        .map(&:freeze).freeze
+          T.cast(partitioned, [T::Array[Keg], T::Array[Cask::Cask]])
+        end
       end
 
       sig { returns(T::Array[Tap]) }
       def to_taps
-        @to_taps ||= T.let(downcased_unique_named.map { |name| Tap.fetch name }.uniq.freeze, T.nilable(T::Array[Tap]))
+        return @to_taps if @to_taps
+
+        to_taps = downcased_unique_named.map { |name| Tap.fetch name }.uniq.freeze
+        @to_taps = T.let(to_taps, T.nilable(T::Array[Tap]))
+        to_taps
       end
 
       sig { returns(T::Array[Tap]) }
       def to_installed_taps
-        @to_installed_taps ||= T.let(to_taps.each do |tap|
+        return @to_installed_taps if @to_installed_taps
+
+        to_installed_taps = to_taps.each do |tap|
           raise TapUnavailableError, tap.name unless tap.installed?
-        end.uniq.freeze, T.nilable(T::Array[Tap]))
+        end.uniq.freeze
+        @to_installed_taps = T.let(to_installed_taps, T.nilable(T::Array[Tap]))
+        to_installed_taps
       end
 
       sig { returns(T::Array[String]) }
@@ -335,6 +311,19 @@ module Homebrew
 
       private
 
+      sig { params(method: Symbol).returns(T::Array[Keg]) }
+      def formula_kegs(method)
+        require "missing_formula"
+
+        kegs = to_formulae_and_casks(only: :formula, method:).freeze
+        T.cast(kegs, T::Array[Keg])
+      rescue NoSuchKegError => e
+        if (reason = MissingFormula.suggest_command(e.name, "uninstall"))
+          $stderr.puts reason
+        end
+        raise
+      end
+
       sig {
         params(name: String, only: T.nilable(Symbol), method: T.nilable(Symbol), warn: T::Boolean)
           .returns(T.any(Formula, Keg, Cask::Cask, T::Array[Keg]))
@@ -343,13 +332,17 @@ module Homebrew
         require "api/env"
 
         Homebrew::API.with_no_api_env_if_needed(@without_api) do
+          if method == :bottle && only != :cask && HOMEBREW_BOTTLES_EXTNAME_REGEX.match?(name)
+            return Formulary.from_bottle(name, @override_spec || :stable, force_bottle: @force_bottle, flags: @flags)
+          end
+
           unreadable_error = nil
 
           formula_or_kegs = if only != :cask
             begin
               case method
-              when nil, :factory
-                Formulary.factory(name, *@override_spec, warn:, force_bottle: @force_bottle, flags: @flags)
+              when nil, :factory, :bottle, :resolve_cask
+                Formulary.factory(name, @override_spec || :stable, warn:, force_bottle: @force_bottle, flags: @flags)
               when :resolve
                 resolve_formula(name)
               when :latest_kegs
@@ -357,8 +350,7 @@ module Homebrew
               when :default_kegs
                 resolve_default_keg(name)
               when :kegs
-                _, kegs = resolve_kegs(name)
-                kegs
+                resolve_kegs(name)[1]
               else
                 raise
               end
@@ -388,15 +380,13 @@ module Homebrew
 
             cask = begin
               config = Cask::Config.from_args(@parent) if @cask_options
-              options = { warn: }.compact
               untrusted_installed_cask = (load_untrusted_installed_cask(name, config:) if want_keg_like_cask)
-              candidate_cask = untrusted_installed_cask || Cask::CaskLoader.load(name, config:, **options)
-              skip_installed_caskfile_load = if untrusted_installed_cask
-                !untrusted_installed_cask.loaded_from_api?
+              candidate_cask = untrusted_installed_cask
+              candidate_cask ||= if want_keg_like_cask || [:resolve, :resolve_cask].include?(method)
+                Cask::CaskLoader.load_prefer_installed(name, config:, warn:)
               else
-                false
+                Cask::CaskLoader.load(name, config:, warn:)
               end
-
               if unreadable_error
                 onoe <<~EOS
                   Failed to load formula: #{name}
@@ -407,18 +397,15 @@ module Homebrew
 
               # If we're trying to get a keg-like Cask, do our best to use the same cask
               # file that was used for installation, if possible.
-              if want_keg_like_cask && !skip_installed_caskfile_load &&
+              if want_keg_like_cask && !untrusted_installed_cask &&
                  (installed_caskfile = candidate_cask.installed_caskfile) &&
                  installed_caskfile.exist?
                 cask = Cask::CaskLoader.load_from_installed_caskfile(installed_caskfile)
 
                 requested_tap, requested_token = Tap.with_cask_token(name)
-                if requested_tap && requested_token
-                  installed_cask_tap = cask.tab.tap
-
-                  if installed_cask_tap && installed_cask_tap != requested_tap
-                    raise Cask::TapCaskUnavailableError.new(requested_tap, requested_token)
-                  end
+                if requested_tap && requested_token &&
+                   (installed_cask_tap = cask.tab.tap) && installed_cask_tap != requested_tap
+                  raise Cask::TapCaskUnavailableError.new(requested_tap, requested_token)
                 end
 
                 cask
@@ -502,8 +489,7 @@ module Homebrew
         return if Homebrew::Trust.trusted?(:cask, "#{installed_tap.name}/#{token}")
 
         if installed_caskfile.extname == ".json"
-          return Cask::CaskLoader.load_from_installed_caskfile(installed_caskfile,
-                                                               config:)
+          return Cask::CaskLoader.load_from_installed_caskfile(installed_caskfile, config:, api_fallback: false)
         end
 
         return unless (cask_version = Cask::Caskroom.cask_installed_version(token))

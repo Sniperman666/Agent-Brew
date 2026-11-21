@@ -836,7 +836,7 @@ RSpec.describe Homebrew::Trust, :trust_store do
     end
 
     it "refuses to evaluate the formula" do
-      expect { Formulary.factory(formula_path) }.to raise_error(Homebrew::UntrustedTapError)
+      expect { Formulary.from_path(formula_path) }.to raise_error(Homebrew::UntrustedTapError)
     end
   end
 
@@ -961,6 +961,19 @@ RSpec.describe Homebrew::Trust, :trust_store do
       .to output(%r{Skipping thirdparty/foo because it is not trusted}).to_stderr
   ensure
     described_class.clear!(:tap)
+    FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+  end
+
+  it "does not warn about untrusted taps when completing" do
+    ENV["HOMEBREW_COMPLETION"] = "1"
+    tap = Tap.fetch("thirdparty", "foo")
+    formula_path = tap.formula_dir/"untrusted.rb"
+    formula_path.dirname.mkpath
+    FileUtils.touch formula_path
+
+    expect { expect(described_class.trusted_formula_files([formula_path])).to eq([]) }
+      .not_to output.to_stderr
+  ensure
     FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
   end
 

@@ -39,6 +39,9 @@ module Homebrew
                description: "Print the verification and post-install steps."
         switch "-n", "--dry-run",
                description: "Show what would be installed, but do not actually install anything."
+        switch "--as-dependency",
+               description: "Install <formula> or <cask> as a dependency without marking it as installed on " \
+                            "request. Previously requested packages retain their status."
         switch "--no-ask", "--yes", "-y",
                description: "Do not ask for confirmation before downloading and installing. Ask mode is the default.",
                env:         :no_ask
@@ -111,9 +114,6 @@ module Homebrew
           [:switch, "--skip-link", {
             description: "Install but skip linking the keg into the prefix.",
           }],
-          [:switch, "--as-dependency", {
-            description: "Install but mark as installed as a dependency and not installed on request.",
-          }],
           [:flag, "--bottle-arch=", {
             depends_on:  "--build-bottle",
             description: "Optimise bottles for the specified architecture rather than the oldest " \
@@ -136,7 +136,7 @@ module Homebrew
           send(*args, **options)
           conflicts "--cask", args.last
         end
-        formula_options
+        formula_options bottles: true
         [
           [:switch, "--cask", "--casks", {
             description: "Treat all named arguments as casks.",
@@ -177,6 +177,9 @@ module Homebrew
 
       sig { override.void }
       def run
+        args = self.args
+        dry_run = args.dry_run?
+
         if args.env.present?
           # Can't use `replacement: false` because `install_args` are used by
           # `build.rb`. Instead, `hide_from_man_page` and don't do anything with
@@ -186,13 +189,7 @@ module Homebrew
         end
 
         args.named.each do |name|
-          if (tap_with_name = Tap.with_formula_name(name))
-            tap, = tap_with_name
-          elsif (tap_with_token = Tap.with_cask_token(name))
-            tap, = tap_with_token
-          end
-
-          tap&.ensure_installed!
+          (Tap.with_formula_name(name) || Tap.with_cask_token(name))&.first&.ensure_installed!
         end
         Homebrew::Trust.trust_fully_qualified_items!(args.named, type: args.only_formula_or_cask)
 
@@ -205,25 +202,26 @@ module Homebrew
           EOS
         end
 
-        formulae, casks = T.cast(
-          args.named.to_formulae_and_casks(warn: false).partition { it.is_a?(Formula) },
-          [T::Array[Formula], T::Array[Cask::Cask]],
-        )
-        ask = !args.no_ask? && !args.dry_run?
+        packages_by_type = args.named.to_formulae_and_casks(method: :bottle, warn: false).partition do
+          it.is_a?(Formula)
+        end
+        formulae, casks = T.cast(packages_by_type, [T::Array[Formula], T::Array[Cask::Cask]])
+        installed_on_request = !args.as_dependency?
+        ask = !args.no_ask? && !dry_run
         cask_upgrade_summary = T.let([], T::Array[VersionChange])
 
         installed_casks = T.let([], T::Array[Cask::Cask])
         new_casks = T.let([], T::Array[Cask::Cask])
         upgrade_casks = T.let([], T::Array[Cask::Cask])
         fetch_casks = T.let([], T::Array[Cask::Cask])
+        failed_casks = T.let([], T::Array[Cask::Cask])
+        prefetched_cask_installers = []
         if casks.any?
           require "cask/installer"
           require "cask/upgrade"
           require "install"
 
-          prefetched_cask_installers = T.let([], T::Array[Cask::Installer])
-
-          if args.dry_run?
+          if dry_run
             Install.print_dry_run_casks(casks, skip_cask_deps: args.skip_cask_deps?, include_installed: false)
             # Only a mixed invocation has formulae left to report. The formula
             # path below runs preinstall checks that are not dry-run guarded.
@@ -246,43 +244,31 @@ module Homebrew
           formulae = Homebrew::Attestation.sort_formulae_for_install(formulae)
         end
 
-        # if the user's flags will prevent bottle only-installations when no
-        # developer tools are available, we need to stop them early on
-        build_flags = []
-        unless DevelopmentTools.installed?
-          build_flags << "--HEAD" if args.HEAD?
-          build_flags << "--build-bottle" if args.build_bottle?
-          build_flags << "--build-from-source" if args.build_from_source?
-
-          raise BuildFlagsError.new(build_flags, bottled: formulae.all?(&:bottled?)) if build_flags.present?
-        end
-
-        if build_flags.present? && !Homebrew::EnvConfig.developer?
-          opoo "building from source is not supported!"
-          puts "You're on your own. Failures are expected so don't create any issues, please!"
-        end
+        check_build_flags(formulae)
 
         installed_formulae = formulae.select do |f|
           Install.install_formula?(
             f,
-            head:              args.HEAD?,
-            fetch_head:        args.fetch_HEAD?,
-            only_dependencies: args.only_dependencies?,
-            force:             args.force?,
-            quiet:             args.quiet?,
-            skip_link:         args.skip_link?,
-            overwrite:         args.overwrite?,
+            head:                 args.HEAD?,
+            fetch_head:           args.fetch_HEAD?,
+            only_dependencies:    args.only_dependencies?,
+            force:                args.force?,
+            quiet:                args.quiet?,
+            skip_link:            args.skip_link?,
+            overwrite:            args.overwrite?,
+            installed_on_request:,
           )
         end
 
         return if formulae.any? && installed_formulae.empty? && casks.empty?
 
         require "install"
+        require "install/fetch_result"
         initial_package_count = Homebrew.messages.package_count
 
         formulae_installer = Install.formula_installers(
           installed_formulae,
-          installed_on_request:       !args.as_dependency?,
+          installed_on_request:,
           build_bottle:               args.build_bottle?,
           force_bottle:               args.force_bottle?,
           bottle_arch:                args.bottle_arch,
@@ -300,13 +286,13 @@ module Homebrew
           debug:                      args.debug?,
           quiet:                      args.quiet?,
           verbose:                    args.verbose?,
-          dry_run:                    args.dry_run?,
+          dry_run:,
           skip_post_install:          args.skip_post_install?,
           skip_link:                  args.skip_link?,
         )
 
         shared_download_queue = T.let(nil, T.nilable(Homebrew::DownloadQueue))
-        if !args.dry_run? && formulae_installer.any?
+        if !dry_run && formulae_installer.any?
           shared_download_queue = Homebrew::DownloadQueue.new(pour: true)
           # Start bottle manifest (and, once downloads are confirmed, bottle)
           # transfers before the local-only work below.
@@ -323,7 +309,7 @@ module Homebrew
             installed_formulae,
             flags:                      args.flags_only,
             ask:                        ask,
-            installed_on_request:       !args.as_dependency?,
+            installed_on_request:,
             force_bottle:               args.force_bottle?,
             build_from_source_formulae: args.build_from_source_formulae,
             interactive:                args.interactive?,
@@ -333,7 +319,7 @@ module Homebrew
             debug:                      args.debug?,
             quiet:                      args.quiet?,
             verbose:                    args.verbose?,
-            dry_run:                    args.dry_run?,
+            dry_run:,
           )
 
           # Main block: if asking the user is enabled, show dry-run information.
@@ -361,7 +347,7 @@ module Homebrew
           raise
         end
 
-        dependent_formulae_installer = if args.dry_run?
+        dependent_formulae_installer = if dry_run
           []
         else
           Upgrade.dependent_formula_installers(
@@ -380,59 +366,21 @@ module Homebrew
           )
         end
 
-        if !args.dry_run? && (formulae_installer.any? || dependent_formulae_installer.any? || fetch_casks.any?)
-          download_queue = T.let(shared_download_queue || Homebrew::DownloadQueue.new(pour: true),
-                                 Homebrew::DownloadQueue)
+        if !dry_run && (formulae_installer.any? || dependent_formulae_installer.any? || fetch_casks.any?)
+          download_queue = shared_download_queue || Homebrew::DownloadQueue.new(pour: true)
           shared_download_queue = nil
-          begin
-            all_formulae_installer = Install.enqueue_formulae(
-              (formulae_installer + dependent_formulae_installer).uniq { |fi| fi.formula.full_name },
-              download_queue:,
-            )
-            formulae_installer &= all_formulae_installer
-            dependent_formulae_installer &= all_formulae_installer
-
-            if fetch_casks.any?
-              prefetched_cask_installers = fetch_casks.map do |cask|
-                Cask::Installer.new(
-                  cask,
-                  adopt:          args.adopt?,
-                  binaries:       args.binaries?,
-                  verbose:        args.verbose?,
-                  force:          args.force?,
-                  quiet:          args.quiet?,
-                  skip_cask_deps: args.skip_cask_deps?,
-                  require_sha:    args.cask_require_sha?,
-                  upgrade:        upgrade_casks.include?(cask),
-                  download_queue:,
-                  defer_fetch:    true,
-                )
-              end
-
-              prefetched_cask_installers = Install.enqueue_cask_installers(prefetched_cask_installers)
-            end
-
-            download_queue.fetch(heading: Install.combined_fetch_downloads_heading(
-              formula_names: all_formulae_installer.map { |fi| fi.formula.name },
-              cask_names:    fetch_casks.map(&:full_name),
-            ) || "Fetching dependency downloads")
-            if prefetched_cask_installers
-              Install.fetch_cask_dependencies(prefetched_cask_installers, download_queue:)
-            end
-            # Install everything that did download, rather than aborting the
-            # whole run; the failures above still exit nonzero at the end.
-            all_formulae_installer = Install.reject_failed_downloads(all_formulae_installer, download_queue:)
-            formulae_installer &= all_formulae_installer
-            dependent_formulae_installer &= all_formulae_installer
-          ensure
-            download_queue.shutdown
-          end
+          fetched = fetch_installers(formulae_installer, dependent_formulae_installer, fetch_casks,
+                                     upgrade_casks, failed_casks, download_queue:, installed_on_request:,
+                                     prefetched_cask_installers:)
+          formulae_installer = fetched.formula_installers
+          dependent_formulae_installer = fetched.dependent_formula_installers
+          prefetched_cask_installers = fetched.cask_installers
         end
         shared_download_queue&.shutdown
 
         installed_or_upgraded_formulae = Install.install_formulae(
           formulae_installer,
-          dry_run: args.dry_run?,
+          dry_run:,
           verbose: args.verbose?,
           cleanup: false,
         )
@@ -440,7 +388,7 @@ module Homebrew
         installed_or_upgraded_formulae |= Upgrade.upgrade_dependents(
           dependants, installed_formulae,
           flags:                         args.flags_only,
-          dry_run:                       args.dry_run?,
+          dry_run:,
           force_bottle:                  args.force_bottle?,
           build_from_source_formulae:    args.build_from_source_formulae,
           interactive:                   args.interactive?,
@@ -454,54 +402,11 @@ module Homebrew
           prefetched_formula_installers: dependent_formulae_installer
         )
 
-        installed_or_upgraded_casks = T.let([], T::Array[Cask::Cask])
-        if prefetched_cask_installers
-          new_casks.each do |cask|
-            installer = prefetched_cask_installers.find { |candidate| candidate.cask.equal?(cask) }
-            installer ||= Cask::Installer.new(
-              cask,
-              adopt:          args.adopt?,
-              binaries:       args.binaries?,
-              force:          args.force?,
-              quiet:          args.quiet?,
-              require_sha:    args.cask_require_sha?,
-              skip_cask_deps: args.skip_cask_deps?,
-              verbose:        args.verbose?,
-            )
-            installer.install
-            installed_or_upgraded_casks << cask
-          rescue => e
-            ofail "#{cask.full_name}: #{e}"
-          end
-
-          if !Homebrew::EnvConfig.no_install_upgrade? && installed_casks.any?
-            begin
-              Cask::Upgrade.upgrade_casks!(
-                *installed_casks,
-                force:                      args.force?,
-                dry_run:                    args.dry_run?,
-                binaries:                   args.binaries?,
-                require_sha:                args.cask_require_sha?,
-                skip_cask_deps:             args.skip_cask_deps?,
-                verbose:                    args.verbose?,
-                quiet:                      args.quiet?,
-                skip_prefetch:              true,
-                show_upgrade_summary:       false,
-                summary_upgrades:           cask_upgrade_summary,
-                upgraded_casks:             installed_or_upgraded_casks,
-                prefetched_cask_installers:,
-                args:,
-              )
-            rescue => e
-              ofail e
-            end
-          end
-        end
-
         Install.finish_installation(
           formulae:      installed_or_upgraded_formulae,
-          casks:         installed_or_upgraded_casks,
-          dry_run:       args.dry_run?,
+          casks:         install_casks(new_casks, installed_casks, failed_casks,
+                                       prefetched_cask_installers, cask_upgrade_summary, installed_on_request:),
+          dry_run:,
           display_times: args.display_times?,
         )
         if cask_upgrade_summary.present? && Homebrew.messages.package_count - initial_package_count >= 2
@@ -526,12 +431,157 @@ module Homebrew
         else T.absurd(e)
         end
 
+        report_missing_package(name, e)
+      end
+
+      # Check tool availability and warn about unsupported source builds.
+      sig { params(formulae: T::Array[Formula]).void }
+      def check_build_flags(formulae)
+        build_flags = []
+        build_flags << "--HEAD" if args.HEAD?
+        build_flags << "--build-bottle" if args.build_bottle?
+        build_flags << "--build-from-source" if args.build_from_source?
+
+        return if build_flags.empty?
+
+        unless DevelopmentTools.installed?
+          raise BuildFlagsError.new(build_flags, bottled: formulae.all?(&:bottled?))
+        end
+
+        Install.warn_on_build_from_source
+      end
+
+      # Fetch the shared install plan and retain only formulae whose downloads succeeded.
+      sig {
+        params(
+          formulae_installer: T::Array[FormulaInstaller], dependent_formulae_installer: T::Array[FormulaInstaller],
+          fetch_casks: T::Array[Cask::Cask], upgrade_casks: T::Array[Cask::Cask], failed_casks: T::Array[Cask::Cask],
+          download_queue: Homebrew::DownloadQueue, installed_on_request: T::Boolean,
+          prefetched_cask_installers: T::Array[Cask::Installer]
+        ).returns(Install::FetchResult)
+      }
+      def fetch_installers(formulae_installer, dependent_formulae_installer, fetch_casks, upgrade_casks, failed_casks,
+                           download_queue:, installed_on_request:, prefetched_cask_installers: [])
+        all_formulae_installer = Install.enqueue_formulae(
+          (formulae_installer + dependent_formulae_installer).uniq { |fi| fi.formula.full_name },
+          download_queue:,
+        )
+        formulae_installer &= all_formulae_installer
+        dependent_formulae_installer &= all_formulae_installer
+
+        if fetch_casks.any?
+          prefetched_cask_installers = fetch_casks.map do |cask|
+            Cask::Installer.new(
+              cask,
+              adopt:                args.adopt?,
+              binaries:             args.binaries?,
+              verbose:              args.verbose?,
+              force:                args.force?,
+              quiet:                args.quiet?,
+              skip_cask_deps:       args.skip_cask_deps?,
+              require_sha:          args.cask_require_sha?,
+              upgrade:              upgrade_casks.include?(cask),
+              download_queue:,
+              defer_fetch:          true,
+              installed_on_request:,
+            )
+          end
+
+          prefetched_cask_installers = Install.enqueue_cask_installers(
+            prefetched_cask_installers,
+            failed_casks:,
+          )
+        end
+
+        download_queue.fetch(heading: Install.combined_fetch_downloads_heading(
+          formula_names: all_formulae_installer.map { |fi| fi.formula.name },
+          cask_names:    fetch_casks.map(&:full_name),
+        ) || "Fetching dependency downloads")
+        if fetch_casks.any?
+          Install.fetch_cask_dependencies(prefetched_cask_installers, download_queue:)
+        end
+        # Install everything that did download, rather than aborting the
+        # whole run; the failures above still exit nonzero at the end.
+        all_formulae_installer = Install.reject_failed_downloads(all_formulae_installer, download_queue:)
+        Install::FetchResult.new(
+          formula_installers:           formulae_installer & all_formulae_installer,
+          dependent_formula_installers: dependent_formulae_installer & all_formulae_installer,
+          cask_installers:              prefetched_cask_installers,
+        )
+      ensure
+        download_queue.shutdown
+      end
+
+      # Install downloaded casks and collect upgrades for the final summary.
+      sig {
+        params(
+          new_casks: T::Array[Cask::Cask], installed_casks: T::Array[Cask::Cask], failed_casks: T::Array[Cask::Cask],
+          prefetched_cask_installers: T::Array[Cask::Installer],
+          cask_upgrade_summary: T::Array[VersionChange], installed_on_request: T::Boolean
+        ).returns(T::Array[Cask::Cask])
+      }
+      def install_casks(new_casks, installed_casks, failed_casks, prefetched_cask_installers, cask_upgrade_summary,
+                        installed_on_request:)
+        installed_or_upgraded_casks = T.let([], T::Array[Cask::Cask])
+        new_casks.each do |cask|
+          next if failed_casks.any? { |failed_cask| failed_cask.equal?(cask) }
+
+          installer = prefetched_cask_installers.find { |candidate| candidate.cask.equal?(cask) }
+          installer ||= Cask::Installer.new(
+            cask,
+            adopt:                args.adopt?,
+            binaries:             args.binaries?,
+            force:                args.force?,
+            quiet:                args.quiet?,
+            require_sha:          args.cask_require_sha?,
+            skip_cask_deps:       args.skip_cask_deps?,
+            verbose:              args.verbose?,
+            installed_on_request:,
+          )
+          installer.install
+          installed_or_upgraded_casks << cask
+        rescue => e
+          ofail "#{cask.full_name}: #{e}"
+        end
+
+        installed_casks_to_upgrade = installed_casks.reject do |cask|
+          failed_casks.any? { |failed_cask| failed_cask.equal?(cask) }
+        end
+        if !Homebrew::EnvConfig.no_install_upgrade? && installed_casks_to_upgrade.any?
+          begin
+            Cask::Upgrade.upgrade_casks!(
+              *installed_casks_to_upgrade,
+              force:                      args.force?,
+              dry_run:                    args.dry_run?,
+              binaries:                   args.binaries?,
+              require_sha:                args.cask_require_sha?,
+              skip_cask_deps:             args.skip_cask_deps?,
+              verbose:                    args.verbose?,
+              quiet:                      args.quiet?,
+              skip_prefetch:              true,
+              show_upgrade_summary:       false,
+              summary_upgrades:           cask_upgrade_summary,
+              upgraded_casks:             installed_or_upgraded_casks,
+              prefetched_cask_installers:,
+              args:,
+            )
+          rescue => e
+            ofail e
+          end
+        end
+
+        installed_or_upgraded_casks
+      end
+
+      # Explain a missing package and suggest matching names where applicable.
+      sig { params(name: String, error: Exception).void }
+      def report_missing_package(name, error)
         if name == "updog"
           ofail "What's updog?"
           return
         end
 
-        opoo e
+        opoo error
 
         require "missing_formula"
         reason = MissingFormula.reason(name, silent: true)

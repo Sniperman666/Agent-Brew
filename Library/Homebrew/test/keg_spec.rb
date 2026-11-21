@@ -39,6 +39,20 @@ RSpec.describe Keg do
     expect(described_class.all).to eq([keg])
   end
 
+  describe "#deleted_formula?" do
+    it "returns true when no tap provides the formula" do
+      expect(keg.deleted_formula?).to be true
+    end
+
+    it "returns false when a tap provides the formula" do
+      formula_path = CoreTap.instance.new_formula_path("foo")
+      formula_path.dirname.mkpath
+      formula_path.write ""
+
+      expect(keg.deleted_formula?).to be false
+    end
+  end
+
   describe "#formula_preserve_rpath?" do
     let(:fallback_formula) do
       formula("foo") do
@@ -83,6 +97,15 @@ RSpec.describe Keg do
     allow(Language::Python).to receive(:major_minor_version).and_raise("must not run Python")
 
     expect(Class.new(described_class).must_be_writable_directories).to include(site_packages)
+  end
+
+  it "does not require a missing libexec directory" do
+    RSpec::Mocks.with_temporary_scope do
+      stub_const("HOMEBREW_PREFIX", mktmpdir)
+      keg_class = Class.new(described_class)
+      expect(keg_class.must_exist_directories | keg_class.must_be_writable_directories)
+        .not_to include(HOMEBREW_PREFIX/"libexec")
+    end
   end
 
   specify "#empty_installation?" do
@@ -402,6 +425,34 @@ RSpec.describe Keg do
       expect(dst).not_to be_a_symlink
     end
 
+    it "prints linked paths during a dry run" do
+      keg.link
+
+      expect do
+        keg.unlink(dry_run: true)
+      end.to output(<<~EOS).to_stdout
+        #{HOMEBREW_PREFIX}/bin/goodbye_cruel_world
+        #{HOMEBREW_PREFIX}/bin/helloworld
+        #{HOMEBREW_PREFIX}/bin/hiworld
+      EOS
+
+      expect(dst).to be_a_symlink
+    end
+
+    it "prunes symlinked directories during a dry run" do
+      src = keg/"bin/linked_dir"
+      src.mkpath
+      link = HOMEBREW_PREFIX/"bin/linked_dir"
+      link.make_relative_symlink(src)
+
+      expect(Find).to receive(:prune).at_least(:once).and_call_original
+      expect do
+        keg.unlink(dry_run: true)
+      end.to output("#{link}\n").to_stdout
+
+      expect(link).to be_a_symlink
+    end
+
     it "prunes empty top-level directories" do
       mkpath HOMEBREW_PREFIX/"lib/foo/bar"
       mkpath keg/"lib/foo/bar"
@@ -506,6 +557,10 @@ RSpec.describe Keg do
       (keg/"INSTALL_RECEIPT.json").write({ aliases: names }.to_json)
     end
 
+    it "does not remove a Keg during a dry run" do
+      expect { keg.uninstall(dry_run: true) }.not_to change(keg, :exist?).from(true)
+    end
+
     it "keeps a versioned opt alias that points at a newer keg" do
       new_keg = setup_test_keg("foo", "2.0")
       write_aliases(keg, ["foo@1.0"])
@@ -535,6 +590,19 @@ RSpec.describe Keg do
       keg.uninstall
 
       expect(alias_link).not_to be_a_symlink
+    end
+
+    it "keeps a versioned opt alias that a newer keg owns" do
+      new_keg = setup_test_keg("foo", "2.0")
+      write_aliases(keg, ["foo@1"])
+      write_aliases(new_keg, ["foo@2"])
+      alias_link = HOMEBREW_PREFIX/"opt/foo@2"
+      alias_link.parent.mkpath
+      alias_link.make_relative_symlink(HOMEBREW_CELLAR/"foo/2.0")
+
+      keg.uninstall
+
+      expect(alias_link).to be_a_symlink
     end
   end
 

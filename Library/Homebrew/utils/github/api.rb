@@ -31,8 +31,8 @@ module GitHub
   CREATE_GIST_SCOPES = ["gist"].freeze
   CREATE_ISSUE_FORK_OR_PR_SCOPES = ["repo"].freeze
   CREATE_WORKFLOW_SCOPES = ["workflow"].freeze
-  ALL_SCOPES = T.let((CREATE_GIST_SCOPES + CREATE_ISSUE_FORK_OR_PR_SCOPES + CREATE_WORKFLOW_SCOPES).freeze,
-                     T::Array[String])
+  all_scopes = (CREATE_GIST_SCOPES + CREATE_ISSUE_FORK_OR_PR_SCOPES + CREATE_WORKFLOW_SCOPES)
+  ALL_SCOPES = T.let(all_scopes.freeze, T::Array[String])
   private_constant :ALL_SCOPES
   GITHUB_ACCESS_TOKEN_REGEX = %r{
     ^(?:
@@ -49,6 +49,8 @@ module GitHub
   module API
     extend SystemCommand::Mixin
     extend Utils::Output::Mixin
+
+    @credentials_error_message = T.let(nil, T.nilable(String))
 
     # Generic API error.
     class Error < RuntimeError
@@ -79,13 +81,14 @@ module GitHub
 
     # Error when the API rate limit is exceeded.
     class RateLimitExceededError < Error
-      sig { params(github_message: String, reset: Integer, resource: String, limit: Integer).void }
+      sig { params(github_message: String, reset: Integer, resource: String, limit: T.nilable(Integer)).void }
       def initialize(github_message, reset:, resource:, limit:)
         @reset = reset
+        @resource = resource
         new_pat_message = ", or:\n#{GitHub.pat_blurb}" if API.credentials.blank?
         message = <<~EOS
           GitHub API Error: #{github_message}
-          Rate limit exceeded for #{resource} resource (#{limit} limit).
+          Rate limit exceeded for #{resource} resource#{" (#{limit} limit)" if limit}.
           Try again in #{pretty_ratelimit_reset}#{new_pat_message}
         EOS
         super(message, github_message)
@@ -93,6 +96,9 @@ module GitHub
 
       sig { returns(Integer) }
       attr_reader :reset
+
+      sig { returns(String) }
+      attr_reader :resource
 
       sig { returns(String) }
       def pretty_ratelimit_reset
@@ -170,9 +176,9 @@ module GitHub
     ].freeze
 
     # Sleeps until the rate limit from the given exception has reset.
-    sig { params(exception: RateLimitExceededError).void }
-    def self.sleep_for_rate_limit(exception)
-      sleep_seconds = [exception.reset - Time.now.to_i, 1].max
+    sig { params(exception: RateLimitExceededError, minimum: Integer).void }
+    def self.sleep_for_rate_limit(exception, minimum: 1)
+      sleep_seconds = [exception.reset - Time.now.to_i, minimum].max
       opoo "GitHub rate limit exceeded, sleeping for #{sleep_seconds} seconds..."
       sleep sleep_seconds
     end
@@ -193,10 +199,15 @@ module GitHub
       gh_out.chomp.presence
     end
 
+    sig { returns(T::Boolean) }
+    def self.keychain_available? = false
+
     # Gets the password field from `git-credential-osxkeychain` for github.com,
     # but only if that password looks like a GitHub access token.
     sig { returns(T.nilable(String)) }
     def self.keychain_username_password
+      return unless keychain_available?
+
       git_credential_out, _, result = system_command("git",
                                                      args:         ["credential-osxkeychain", "get"],
                                                      input:        ["protocol=https\n", "host=github.com\n"],
@@ -227,7 +238,7 @@ module GitHub
     # `curl` arguments to authenticate a GitHub API request, if credentials are available.
     sig { returns(T::Array[String]) }
     def self.credentials_curl_args
-      return [] if credentials_type == :none
+      return [] if credentials.blank?
 
       ["--header", "Authorization: token #{credentials}"]
     end
@@ -268,7 +279,7 @@ module GitHub
       credentials_scopes = "none" if credentials_scopes.blank?
 
       what = CREDENTIAL_NAMES.fetch(credentials_type)
-      @credentials_error_message ||= T.let(begin
+      @credentials_error_message ||= begin
         error_message = <<~EOS
           Your #{what} credentials do not have sufficient scope!
           Scopes required: #{needed_scopes}
@@ -277,7 +288,7 @@ module GitHub
         EOS
         onoe error_message
         error_message
-      end, T.nilable(String))
+      end
     end
 
     T::Sig::WithoutRuntime.sig {
@@ -478,12 +489,18 @@ module GitHub
       case http_code
       when "401"
         raise AuthenticationFailedError.new(credentials_type, message)
-      when "403"
+      when "403", "429"
         if meta.fetch("x-ratelimit-remaining", 1).to_i <= 0
-          reset = meta.fetch("x-ratelimit-reset").to_i
+          reset = [meta.fetch("x-ratelimit-reset").to_i,
+                   Time.now.to_i + meta.fetch("retry-after", 0).to_i].max
           resource = meta.fetch("x-ratelimit-resource")
           limit = meta.fetch("x-ratelimit-limit").to_i
           raise RateLimitExceededError.new(message, reset:, resource:, limit:)
+        end
+
+        if http_code == "429" || meta.key?("retry-after") || message.downcase.include?("secondary rate limit")
+          reset = Time.now.to_i + [meta.fetch("retry-after", 60).to_i, 60].max
+          raise RateLimitExceededError.new(message, reset:, resource: "secondary", limit: nil)
         end
 
         raise AuthenticationFailedError.new(credentials_type, message)
@@ -504,3 +521,5 @@ module GitHub
     end
   end
 end
+
+require "extend/os/utils/github/api"

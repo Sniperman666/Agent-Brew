@@ -24,7 +24,8 @@ module DependenciesHelpers
       .returns(T::Array[Dependency])
   }
   def recursive_dep_includes(root_dependent, includes, ignores)
-    T.cast(recursive_includes(Dependency, root_dependent, includes, ignores), T::Array[Dependency])
+    dependencies = recursive_includes(Dependency, root_dependent, includes, ignores)
+    T.cast(dependencies, T::Array[Dependency])
   end
 
   sig {
@@ -32,7 +33,8 @@ module DependenciesHelpers
       .returns(Requirements)
   }
   def recursive_req_includes(root_dependent, includes, ignores)
-    T.cast(recursive_includes(Requirement, root_dependent, includes, ignores), Requirements)
+    requirements = recursive_includes(Requirement, root_dependent, includes, ignores)
+    T.cast(requirements, Requirements)
   end
 
   sig {
@@ -45,6 +47,8 @@ module DependenciesHelpers
   }
   def recursive_includes(klass, root_dependent, includes, ignores)
     cache_key = "recursive_includes_#{includes}_#{ignores}"
+    # Only the root's test dependencies are included, so a root with any cannot share these expansions.
+    cache_key += "_#{root_dependent.full_name}" if includes.include?(:test?) && root_dependent.deps.any?(&:test?)
 
     klass.expand(root_dependent, cache_key:) do |dependent, dep|
       next Dependable::PRUNE if ignores.any? { |ignore| dep.public_send(ignore) }

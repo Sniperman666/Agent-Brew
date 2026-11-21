@@ -12,18 +12,21 @@ class VCSDownloadStrategy < AbstractDownloadStrategy
 
   REF_TYPES = [:tag, :branch, :revisions, :revision].freeze
 
-  sig { params(url: String, name: String, version: T.nilable(T.any(String, Version)), meta: T.untyped).void }
+  # Formula `url` specs reach download strategies as arbitrary options.
+  sig { params(url: String, name: String, version: T.nilable(T.any(String, Version)), meta: T.untyped).void } # rubocop:disable Homebrew/NoUntypedKeywordRest
   def initialize(url, name, version, **meta)
     super
     # Deprecate stable Subversion, CVS, Mercurial and Fossil sources in the next major release.
     # if !head? && !is_a?(GitDownloadStrategy)
     #   odeprecated self.class.to_s, "GitDownloadStrategy or CurlDownloadStrategy", disable: true
     # end
-    extracted_ref = extract_ref(meta)
-    @ref_type = T.let(extracted_ref.fetch(0), T.nilable(Symbol))
-    @ref = T.let(extracted_ref.fetch(1), T.untyped)
+    ref_type = REF_TYPES.find { |type| meta.key?(type) }
+    @ref_type = T.let(ref_type, T.nilable(Symbol))
+    ref = (meta[ref_type] if ref_type)
+    @ref = T.let(ref, T.untyped)
     @revision = T.let(meta[:revision], T.nilable(String))
-    @cached_location = T.let(@cache/Utils.safe_filename("#{name}--#{cache_tag}"), Pathname)
+    cached_location = @cache/Utils.safe_filename("#{name}--#{cache_tag}")
+    @cached_location = T.let(cached_location, Pathname)
     @fetching = T.let(false, T::Boolean)
   end
 
@@ -130,10 +133,4 @@ class VCSDownloadStrategy < AbstractDownloadStrategy
 
   sig { overridable.returns(T.nilable(String)) }
   def current_revision; end
-
-  sig { params(specs: T::Hash[T.nilable(Symbol), T.untyped]).returns([T.nilable(Symbol), T.untyped]) }
-  def extract_ref(specs)
-    key = REF_TYPES.find { |type| specs.key?(type) }
-    [key, specs[key]]
-  end
 end

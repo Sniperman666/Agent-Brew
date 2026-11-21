@@ -3,6 +3,7 @@
 
 require "uri"
 require "utils/github/actions"
+require "utils/github/workflows"
 require "utils/github/api"
 require "utils/output"
 
@@ -12,6 +13,7 @@ require "system_command"
 #
 # @api internal
 module GitHub
+  extend Workflows
   extend SystemCommand::Mixin
   extend Utils::Output::Mixin
 
@@ -19,14 +21,14 @@ module GitHub
 
   WorkflowArray = T.type_alias { [T::Array[T::Hash[String, T.untyped]], String, String, String, String, T::Array[String], String] }
 
-  sig { params(repo: String, filters: T.untyped).returns(T::Array[T::Hash[String, T.untyped]]) }
-  def self.issues(repo:, **filters)
+  sig { params(repo: String, state: String, labels: String).returns(T::Array[T::Hash[String, T.untyped]]) }
+  def self.issues(repo:, state:, labels:)
     uri = url_to("repos", repo, "issues")
-    uri.query = URI.encode_www_form(filters)
+    uri.query = URI.encode_www_form(state:, labels:)
     API.open_rest(uri)
   end
 
-  sig { params(query: String, qualifiers: T.untyped).returns(T::Array[T::Hash[String, T.untyped]]) }
+  sig { params(query: String, qualifiers: T.anything).returns(T::Array[T::Hash[String, T.untyped]]) }
   def self.search_issues(query, **qualifiers)
     json = search("issues", query, **qualifiers)
     json.fetch("items", [])
@@ -137,7 +139,7 @@ module GitHub
     API.open_rest(uri) { |json| json.fetch("private", true) }
   end
 
-  sig { params(main_params: String, qualifiers: T.untyped).returns(String) }
+  sig { params(main_params: String, qualifiers: T.anything).returns(String) }
   def self.search_query_string(*main_params, **qualifiers)
     params = T.let(main_params.to_a, T::Array[T.nilable(String)])
 
@@ -164,7 +166,7 @@ module GitHub
     URI.parse([API_URL, *subroutes].join("/"))
   end
 
-  sig { params(entity: String, queries: String, qualifiers: T.untyped).returns(T::Hash[String, T.untyped]) }
+  sig { params(entity: String, queries: String, qualifiers: T.anything).returns(T::Hash[String, T.untyped]) }
   def self.search(entity, *queries, **qualifiers)
     uri = url_to "search", entity
     uri.query = search_query_string(*queries, **qualifiers)
@@ -216,7 +218,7 @@ module GitHub
     end
   end
 
-  sig { params(user: String, repo: String, workflow: String, ref: String, inputs: T.untyped).void }
+  sig { params(user: String, repo: String, workflow: String, ref: String, inputs: T.anything).void }
   def self.workflow_dispatch_event(user, repo, workflow, ref, **inputs)
     url = "#{API_URL}/repos/#{user}/#{repo}/actions/workflows/#{workflow}/dispatches"
     API.open_rest(url, data:           { ref:, inputs: },
@@ -286,122 +288,6 @@ module GitHub
     API.open_rest(url, data_binary_path: local_file, request_method: :POST, scopes: CREATE_ISSUE_FORK_OR_PR_SCOPES)
   end
 
-  sig {
-    params(
-      user:             String,
-      repo:             String,
-      pull_request:     String,
-      workflow_id:      String,
-      artifact_pattern: String,
-      head_sha:         T.nilable(String),
-    ).returns(WorkflowArray)
-  }
-  def self.get_workflow_run(user, repo, pull_request, workflow_id: "tests.yml", artifact_pattern: "bottles{,_*}",
-                            head_sha: nil)
-    scopes = CREATE_ISSUE_FORK_OR_PR_SCOPES
-
-    # GraphQL unfortunately has no way to get the workflow yml name, so we need an extra REST call.
-    workflow_api_url = "#{API_URL}/repos/#{user}/#{repo}/actions/workflows/#{workflow_id}"
-    workflow_payload = API.open_rest(workflow_api_url, scopes:)
-    workflow_id_num = workflow_payload["id"]
-
-    query = <<~EOS
-      query ($user: String!, $repo: String!, $pr: Int!) {
-        repository(owner: $user, name: $repo) {
-          pullRequest(number: $pr) {
-            commits(last: 1) {
-              nodes {
-                commit {
-                  oid
-                  checkSuites(first: 100) {
-                    nodes {
-                      status,
-                      workflowRun {
-                        databaseId,
-                        url,
-                        workflow {
-                          databaseId
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    EOS
-    variables = {
-      user:,
-      repo:,
-      pr:   pull_request.to_i,
-    }
-    result = API.open_graphql(query, variables:, scopes:)
-
-    commit_node = result["repository"]["pullRequest"]["commits"]["nodes"].first
-    check_suite = if commit_node.present?
-      commit = commit_node["commit"]
-      if head_sha.present? && commit["oid"].downcase != head_sha.downcase
-        raise API::Error, "Pull request ##{pull_request} is at #{commit["oid"]} but expected #{head_sha}."
-      end
-
-      commit["checkSuites"]["nodes"].select do |suite|
-        suite.dig("workflowRun", "workflow", "databaseId") == workflow_id_num
-      end
-    else
-      []
-    end
-
-    [check_suite, user, repo, pull_request, workflow_id, scopes, artifact_pattern]
-  end
-
-  sig { params(workflow_array: WorkflowArray).returns(T::Array[String]) }
-  def self.get_artifact_urls(workflow_array)
-    check_suite, user, repo, pr, workflow_id, scopes, artifact_pattern = *workflow_array
-    if check_suite.empty?
-      raise API::Error, <<~EOS
-        No matching check suite found for these criteria!
-          Pull request: #{pr}
-          Workflow:     #{workflow_id}
-      EOS
-    end
-
-    last_check = check_suite.fetch(-1)
-    status = last_check["status"].sub("_", " ").downcase
-    if status != "completed"
-      raise API::Error, <<~EOS
-        The newest workflow run for ##{pr} is still #{status}!
-          #{Formatter.url last_check["workflowRun"]["url"]}
-      EOS
-    end
-
-    run_id = last_check["workflowRun"]["databaseId"]
-    artifacts = []
-    per_page = 50
-    API.paginate_rest("#{API_URL}/repos/#{user}/#{repo}/actions/runs/#{run_id}/artifacts",
-                      per_page:, scopes:) do |result|
-      result = result["artifacts"]
-      artifacts.concat(result)
-      break if result.length < per_page
-    end
-
-    matching_artifacts =
-      artifacts
-      .group_by { |art| art["name"] }
-      .select { |name| File.fnmatch?(artifact_pattern, name, File::FNM_EXTGLOB) }
-      .map { |_, arts| arts.max_by { |art| art["created_at"] } }
-
-    if matching_artifacts.empty?
-      raise API::Error, <<~EOS
-        No artifacts with the pattern `#{artifact_pattern}` were found!
-          #{Formatter.url last_check["workflowRun"]["url"]}
-      EOS
-    end
-
-    matching_artifacts.map { |art| art["archive_download_url"] }
-  end
-
   sig { params(org: String, team: String).returns(T::Hash[String, String]) }
   def self.members_by_team(org, team)
     query = <<~EOS
@@ -432,7 +318,7 @@ module GitHub
     result["organization"]["team"]["members"]["nodes"].to_h { |member| [member["login"], member["name"]] }
   end
 
-  # Return the published monthly sponsorship tiers for an organisation.
+  # Return published tiers with one-time prices expressed as monthly amounts.
   sig { params(user: String).returns(T::Array[{ description: String, monthly_amount: Integer }]) }
   def self.sponsorship_tiers(user)
     query = <<~EOS
@@ -452,9 +338,10 @@ module GitHub
     EOS
     result = API.open_graphql(query, variables: { user: }, scopes: ["user"])
     Array(result.dig("organization", "sponsorsListing", "tiers", "nodes")).filter_map do |tier|
-      next if tier.nil? || tier["isOneTime"]
+      next if tier.nil?
 
-      { description: tier.fetch("description"), monthly_amount: tier.fetch("monthlyPriceInDollars") }
+      months = tier["isOneTime"] ? 12 : 1
+      { description: tier.fetch("description"), monthly_amount: tier.fetch("monthlyPriceInDollars") / months }
     end
   end
 
@@ -462,10 +349,12 @@ module GitHub
     params(user: String)
       .returns(
         T::Array[{
-          login:          String,
-          monthly_amount: Integer,
-          name:           String,
-          type:           String,
+          login:            String,
+          monthly_amount:   Integer,
+          name:             String,
+          type:             String,
+          tier_description: String,
+          started_at:       String,
         }],
       )
   }
@@ -479,8 +368,11 @@ module GitHub
             }
             nodes {
               isOneTimePayment
+              tierSelectedAt
+              createdAt
               tier {
                 monthlyPriceInDollars
+                description
               }
               sponsorEntity {
                 __typename
@@ -524,10 +416,12 @@ module GitHub
       tier = sponsorship["tier"].presence || {}
 
       {
-        name:           sponsor["name"].presence || sponsor["login"],
-        login:          sponsor["login"],
-        type:           sponsor["__typename"],
-        monthly_amount: tier.fetch("monthlyPriceInDollars", 0),
+        name:             sponsor["name"].presence || sponsor["login"],
+        login:            sponsor["login"],
+        type:             sponsor["__typename"],
+        monthly_amount:   tier.fetch("monthlyPriceInDollars", 0),
+        tier_description: tier.fetch("description", ""),
+        started_at:       (sponsorship["tierSelectedAt"] || sponsorship["createdAt"]).to_s,
       }
     end
   end

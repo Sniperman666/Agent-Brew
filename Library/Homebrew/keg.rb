@@ -19,6 +19,10 @@ class Keg
   include Utils::Output::Mixin
   include Utils::Path
 
+  @must_exist_subdirectories = T.let(nil, T.nilable(T::Array[Pathname]))
+  @must_exist_directories = T.let(nil, T.nilable(T::Array[Pathname]))
+  @must_be_writable_directories = T.let(nil, T.nilable(T::Array[Pathname]))
+
   Cache = type_template { { fixed: T::Hash[Symbol, T.untyped] } }
 
   # Error for when a keg is already linked.
@@ -154,26 +158,32 @@ class Keg
 
   sig { returns(T::Array[Pathname]) }
   def self.must_exist_subdirectories
-    @must_exist_subdirectories ||= T.let((keg_link_directories - %w[var] + %w[
+    @must_exist_subdirectories ||= (keg_link_directories - %w[var] + %w[
       opt
       var/homebrew/linked
-    ]).map { |dir| HOMEBREW_PREFIX/dir }.sort.uniq.freeze, T.nilable(T::Array[Pathname]))
+    ]).map { |dir| HOMEBREW_PREFIX/dir }.sort.uniq.freeze
+  end
+
+  # Formulae may also install symlinks into an existing libexec directory.
+  sig { returns(T::Array[Pathname]) }
+  def self.prefix_subdirectories
+    must_exist_subdirectories + [HOMEBREW_PREFIX/"libexec"].select(&:directory?)
   end
 
   # Keep relatively in sync with
   # {https://github.com/Homebrew/install/blob/HEAD/install.sh}
   sig { returns(T::Array[Pathname]) }
   def self.must_exist_directories
-    @must_exist_directories ||= T.let((must_exist_subdirectories + [
+    @must_exist_directories ||= (must_exist_subdirectories + [
       HOMEBREW_CELLAR,
-    ].sort.uniq).freeze, T.nilable(T::Array[Pathname]))
+    ].sort.uniq).freeze
   end
 
   # Keep relatively in sync with
   # {https://github.com/Homebrew/install/blob/HEAD/install.sh}
   sig { returns(T::Array[Pathname]) }
   def self.must_be_writable_directories
-    @must_be_writable_directories ||= T.let((%w[
+    @must_be_writable_directories ||= (%w[
       etc/bash_completion.d lib/cps lib/pkgconfig
       share/aclocal share/doc share/info share/locale share/man
       share/man/man1 share/man/man2 share/man/man3 share/man/man4
@@ -182,14 +192,14 @@ class Keg
       share/fish share/fish/vendor_completions.d share/fish/vendor_functions.d
       share/pwsh share/pwsh/completions
       var/log
-    ].map { |dir| HOMEBREW_PREFIX/dir } + must_exist_subdirectories + [
+    ].map { |dir| HOMEBREW_PREFIX/dir } + prefix_subdirectories + [
       HOMEBREW_CACHE,
       HOMEBREW_CELLAR,
       HOMEBREW_LOCKS,
       HOMEBREW_LOGS,
       HOMEBREW_REPOSITORY,
       *HOMEBREW_PREFIX.glob("lib/python*/site-packages"),
-    ]).sort.uniq.freeze, T.nilable(T::Array[Pathname]))
+    ]).sort.uniq.freeze
   end
 
   sig { returns(String) }
@@ -214,8 +224,10 @@ class Keg
 
     @path = path
     @name = T.let(path.parent.basename.to_s, String)
-    @linked_keg_record = T.let(HOMEBREW_LINKED_KEGS/name, Pathname)
-    @opt_record = T.let(HOMEBREW_PREFIX/"opt/#{name}", Pathname)
+    linked_keg_record = HOMEBREW_LINKED_KEGS/name
+    @linked_keg_record = T.let(linked_keg_record, Pathname)
+    opt_record = HOMEBREW_PREFIX/"opt/#{name}"
+    @opt_record = T.let(opt_record, Pathname)
     @oldname_opt_records = T.let([], T::Array[Pathname])
     @require_relocation = T.let(false, T::Boolean)
     @overwritten_cask_symlinks = T.let({}, T::Hash[Pathname, [String, Pathname]])
@@ -324,8 +336,10 @@ class Keg
     rmdir_if_possible(opt_record.parent)
   end
 
-  sig { params(raise_failures: T::Boolean).void }
-  def uninstall(raise_failures: false)
+  sig { params(raise_failures: T::Boolean, dry_run: T::Boolean).void }
+  def uninstall(raise_failures: false, dry_run: false)
+    return if dry_run
+
     CacheStoreDatabase.use(:linkage) do |db|
       break unless db.created?
 
@@ -335,7 +349,7 @@ class Keg
     end
 
     # Capture these before we delete the Tab.
-    versioned_aliases = aliases
+    versioned_aliases = rack.subdirs.flat_map { |keg| Keg.new(keg).aliases }
     FileUtils.rm_r(path)
     rmdir_if_possible(path.parent)
     remove_opt_record if optlinked?
@@ -482,6 +496,28 @@ class Keg
   sig { returns(Formula) }
   def to_formula
     Formulary.from_keg(self)
+  end
+
+  # Whether neither the API nor any tap provides this keg's formula any more,
+  # e.g. because it was removed from its tap or installed from a local file.
+  sig { returns(T::Boolean) }
+  def deleted_formula?
+    tap = tab.tap
+    tap_keg_name = tap ? "#{tap}/#{name}" : name
+
+    [
+      Formulary::FromAPILoader,
+      Formulary::FromTapLoader,
+      Formulary::FromNameLoader,
+    ].none? do |loader_class|
+      loader = begin
+        loader_class.try_new(tap_keg_name, warn: false)
+      rescue TapFormulaAmbiguityError => e
+        e.loaders.first
+      end
+
+      loader.instance_of?(Formulary::FromTapLoader) ? loader.path.exist? : loader.present?
+    end
   end
 
   sig { returns(T::Array[Pathname]) }
@@ -637,7 +673,7 @@ class Keg
   sig { returns(T::Array[String]) }
   def aliases
     # Sandboxed builds can write the tab, so ignore aliases that would escape `opt`.
-    (tab.aliases || []).reject { |a| a.include?("/") || ["", ".", ".."].include?(a) }
+    (tab.aliases || []).reject { |a| a.include?("/") || Utils::INVALID_PATH_COMPONENTS.include?(a) }
   end
 
   sig { params(verbose: T::Boolean, dry_run: T::Boolean, overwrite: T::Boolean).void }
@@ -768,7 +804,7 @@ class Keg
     keepme = path/KEEPME_FILE
     return [] if !keepme.exist? || !keepme.readable?
 
-    keepme.readlines.select { |ref| File.exist?(ref.strip) }
+    keepme.each_line.select { |ref| File.exist?(ref.strip) }
   end
 
   sig { returns(T::Array[Pathname]) }

@@ -94,84 +94,116 @@ RSpec.describe Homebrew::DevCmd::Bottle do
     allow(keg).to receive(:delete_pyc_files!).and_raise("placeholdering failed")
     allow(keg).to receive(:replace_placeholders_with_locations).and_raise("restoration ran")
 
-    expect { bottle.run }.to raise_error(RuntimeError, "placeholdering failed")
+    expect do
+      bottle.bottle_keg(formula, keg, tap, Pathname.pwd/"testball.tar.gz", Pathname.pwd/"testball.tar", padded: false)
+    end.to raise_error(RuntimeError, "placeholdering failed")
   end
 
-  it "builds a bottle for the given Formula", :integration_test do
-    setup_test_formula "testball",
-                       tab_attributes: { built_as_bottle: true, built_prefix: Keg::PREFIX_PLACEHOLDER }
-    formula = Formula["testball"]
+  describe "building a bottle", :integration_test do
+    let(:formula) { Formula["testball"] }
 
-    # `brew bottle` should not fail with dead symlink
-    # https://github.com/Homebrew/legacy-homebrew/issues/49007
-    formula.prefix.cd do
-      FileUtils.ln_s "not-exist", "symlink"
-    end
-    formula.libexec.mkpath
-    (formula.libexec/"raw-prefix").binwrite(
-      "\0#{Array.new(Homebrew::DevCmd::Bottle::MAXIMUM_STRING_MATCHES + 1, formula.libexec.to_s).join("\0")}\0",
-    )
-    require "patchelf"
-    library = formula.libexec/"José/libhello.so.0"
-    library.dirname.mkpath
-    FileUtils.cp TEST_FIXTURE_DIR/"elf/libhello.so.0", library
-    FileUtils.cp TEST_FIXTURE_DIR/"elf/hello", formula.libexec/"elf-prefix"
-    patcher = PatchELF::Patcher.new((formula.libexec/"elf-prefix").to_s, on_error: :silent)
-    patcher.add_needed(library.to_s.b)
-    patcher.save
-    stderr = if !Sandbox.available?
-      "Warning: Sandbox unavailable: processing downloaded files without sandboxing!\n"
-    elsif Sandbox.nested_sandbox?
-      "Warning: Processing downloaded files without Homebrew's sandbox; relying on the outer sandbox.\n"
-    elsif OS.linux? && (abi = Sandbox::Landlock.abi_version) && abi < 10
-      network_warning = if abi >= 4
-        "Applying the network restrictions supported by this kernel."
-      else
-        "This kernel cannot restrict network access."
+    before do
+      setup_test_formula "testball",
+                         tab_attributes: { built_as_bottle: true, built_prefix: Keg::PREFIX_PLACEHOLDER }
+
+      # `brew bottle` should not fail with dead symlink
+      # https://github.com/Homebrew/legacy-homebrew/issues/49007
+      formula.prefix.cd do
+        FileUtils.ln_s "not-exist", "symlink"
       end
-      "Warning: Landlock ABI 10 or later is required to deny all network access; found ABI #{abi}. " \
-        "#{network_warning}\n"
-    else
-      ""
-    end
-    stderr = "" if Sandbox.inherited_sandbox?
-
-    begin
-      expect { brew "bottle", "--no-rebuild", "--json", "testball" }
-        .to output(/testball--0\.1.*\.bottle\.tar\.gz/).to_stdout
-        .and output(stderr).to_stderr
-        .and be_a_success
-      expect(HOMEBREW_CELLAR/"testball-bottle.tar").not_to exist
-
-      tag = JSON.parse(Pathname(Dir["testball--0.1*.bottle.json"].fetch(0)).read)
-                .dig("testball", "bottle", "tags").values.fetch(0)
-      expect(tag.fetch("tab")).to include(
-        "changed_files"           => be_an(Array),
-        "linkage_files"           => be_an(Array),
-        "binary_relocation_files" => include("libexec/raw-prefix", "libexec/elf-prefix"),
-        "built_prefix"            => HOMEBREW_PREFIX.to_s,
+      formula.libexec.mkpath
+      (formula.libexec/"raw-prefix").binwrite(
+        "\0#{Array.new(Homebrew::DevCmd::Bottle::MAXIMUM_STRING_MATCHES + 1, formula.libexec.to_s).join("\0")}\0",
       )
-      binary_relocation_diagnostics = tag.fetch("binary_relocation_diagnostics")
-      expect(binary_relocation_diagnostics.size).to eq(Homebrew::DevCmd::Bottle::MAXIMUM_STRING_MATCHES)
-      expect(binary_relocation_diagnostics).to include(
-        include(
-          "path"   => "libexec/raw-prefix",
-          "string" => formula.libexec.to_s,
-          "offset" => be_an(Integer),
-        ),
-      )
-
-      expect { brew "bottle", "--no-rebuild", "--json", "--skip-relocation", "testball" }
-        .to be_a_success
-      skipped_tag = JSON.parse(Pathname(Dir["testball--0.1*.bottle.json"].fetch(0)).read)
-                        .dig("testball", "bottle", "tags").values.fetch(0)
-      expect(skipped_tag.fetch("tab").values_at(
-               "changed_files", "linkage_files", "binary_relocation_files"
-             )).to eq([nil, nil, nil])
-    ensure
-      FileUtils.rm_f Dir.glob("testball--0.1*.bottle.tar.gz")
-      FileUtils.rm_f Dir.glob("testball--0.1*.bottle.json")
+      require "patchelf"
+      library = formula.libexec/"José/libhello.so.0"
+      library.dirname.mkpath
+      FileUtils.cp TEST_FIXTURE_DIR/"elf/libhello.so.0", library
+      FileUtils.cp TEST_FIXTURE_DIR/"elf/hello", formula.libexec/"elf-prefix"
+      patcher = PatchELF::Patcher.new((formula.libexec/"elf-prefix").to_s, on_error: :silent)
+      patcher.add_needed(library.to_s.b)
+      patcher.save
     end
+
+    it "builds a bottle for the given Formula" do
+      stderr = if !Sandbox.available?
+        "Warning: Sandbox unavailable: processing downloaded files without sandboxing!\n"
+      elsif Sandbox.nested_sandbox?
+        "Warning: Processing downloaded files without Homebrew's sandbox; relying on the outer sandbox.\n"
+      elsif OS.linux? && (abi = Sandbox::Landlock.abi_version) && abi < 10
+        network_warning = if abi >= 4
+          "Applying the network restrictions supported by this kernel."
+        else
+          "This kernel cannot restrict network access."
+        end
+        "Warning: Landlock ABI 10 or later is required to deny all network access; found ABI #{abi}. " \
+          "#{network_warning}\n"
+      else
+        ""
+      end
+      stderr = "" if Sandbox.inherited_sandbox?
+
+      begin
+        expect { brew "bottle", "--no-rebuild", "--json", "testball" }
+          .to output(/testball--0\.1.*\.bottle\.tar\.gz/).to_stdout
+          .and output(stderr).to_stderr
+          .and be_a_success
+        expect(HOMEBREW_CELLAR/"testball-bottle.tar").not_to exist
+
+        tag = JSON.parse(Pathname(Dir["testball--0.1*.bottle.json"].fetch(0)).read)
+                  .dig("testball", "bottle", "tags").values.fetch(0)
+        expect(tag.fetch("tab")).to include(
+          "changed_files"           => be_an(Array),
+          "linkage_files"           => be_an(Array),
+          "binary_relocation_files" => include("libexec/raw-prefix", "libexec/elf-prefix"),
+          "built_prefix"            => HOMEBREW_PREFIX.to_s,
+        )
+        binary_relocation_diagnostics = tag.fetch("binary_relocation_diagnostics")
+        expect(binary_relocation_diagnostics.size).to eq(Homebrew::DevCmd::Bottle::MAXIMUM_STRING_MATCHES)
+        expect(binary_relocation_diagnostics).to include(
+          include(
+            "path"   => "libexec/raw-prefix",
+            "string" => formula.libexec.to_s,
+            "offset" => be_an(Integer),
+          ),
+        )
+
+        expect { brew "bottle", "--no-rebuild", "--json", "--skip-relocation", "testball" }
+          .to be_a_success
+        skipped_tag = JSON.parse(Pathname(Dir["testball--0.1*.bottle.json"].fetch(0)).read)
+                          .dig("testball", "bottle", "tags").values.fetch(0)
+        expect(skipped_tag.fetch("tab").values_at(
+                 "changed_files", "linkage_files", "binary_relocation_files"
+               )).to eq([nil, nil, nil])
+      ensure
+        FileUtils.rm_f Dir.glob("testball--0.1*.bottle.tar.gz")
+        FileUtils.rm_f Dir.glob("testball--0.1*.bottle.json")
+      end
+    end
+  end
+
+  it "writes the bottle block to the recorded source despite a matching core name" do
+    core_path = CoreTap.instance.new_formula_path("testball")
+    core_path.dirname.mkpath
+    core_path.write <<~RUBY
+      class Testball < Formula
+        url "https://example.com/testball-0.1.tar.gz"
+      end
+    RUBY
+    path = mktmpdir/"testball.rb"
+    path.write <<~RUBY
+      class Testball < Formula
+        url "https://example.com/testball-1.0.tar.gz"
+      end
+    RUBY
+    json = path.dirname/"testball.bottle.json"
+    json.write stub_hash(name: "testball", version: "1.0", path: path.relative_path_from(HOMEBREW_REPOSITORY),
+                         cellar: "any_skip_relocation", os: "arm64_tahoe", sha256: "a" * 64)
+    allow_any_instance_of(FormulaVersions).to receive(:formula_at_revision)
+
+    described_class.new(["--merge", "--write", "--no-commit", json.to_s]).run
+
+    expect(path.read).to include("sha256 cellar: :any_skip_relocation, arm64_tahoe:")
   end
 
   describe "--merge", :integration_test do
@@ -547,6 +579,83 @@ RSpec.describe Homebrew::DevCmd::Bottle do
     end
   end
 
+  describe "#write_bottle_json" do
+    subject(:command) { described_class.new(["--merge", "test.json"]) }
+
+    it "writes JSON to a new bottle file" do
+      path = mktmpdir/"test.bottle.json"
+      command.write_bottle_json(path.to_s, '{"bottle":{}}')
+
+      expect(path.read).to eq('{"bottle":{}}')
+    end
+
+    it "replaces the destination without overwriting another hard link" do
+      path = mktmpdir/"test.bottle.json"
+      path.write("old bottle")
+      previous = path.dirname/"previous.bottle.json"
+      File.link(path, previous)
+      command.write_bottle_json(path.to_s, '{"bottle":{}}')
+
+      expect([path.read, previous.read]).to eq(['{"bottle":{}}', "old bottle"])
+    end
+  end
+
+  describe "#warn_missing_all_bottle" do
+    subject(:command) { described_class.new(["--merge", "test.json"]) }
+
+    let(:event_path) { mktmpdir/"event.json" }
+
+    before do
+      ENV["GITHUB_EVENT_PATH"] = event_path.to_s
+    end
+
+    it "posts the formula and platform diagnostics on the triggering pull request" do
+      event_path.write({ repository: { full_name: "Homebrew/homebrew-core" }, pull_request: { number: 123 } }.to_json)
+
+      expect(GitHub).to receive(:create_issue_comment)
+        .with("Homebrew/homebrew-core", 123,
+              include("foo should have had an `:all` bottle", '"sha256": "abc123"'))
+
+      command.warn_missing_all_bottle("foo", [{ "sha256" => "abc123" }])
+    end
+
+    it "does nothing outside GitHub Actions" do
+      ENV.delete("GITHUB_EVENT_PATH")
+
+      expect(GitHub).not_to receive(:create_issue_comment)
+
+      command.warn_missing_all_bottle("foo", [])
+    end
+
+    it "ignores events without a pull request" do
+      event_path.write({ repository: { full_name: "Homebrew/homebrew-core" } }.to_json)
+
+      expect(GitHub).not_to receive(:create_issue_comment)
+
+      command.warn_missing_all_bottle("foo", [])
+    end
+
+    it "warns when the event file is missing" do
+      expect { command.warn_missing_all_bottle("foo", []) }
+        .to output(/Failed to post missing `:all` bottle warning/).to_stderr
+    end
+
+    it "warns when the event file is malformed" do
+      event_path.write("{")
+
+      expect { command.warn_missing_all_bottle("foo", []) }
+        .to output(/Failed to post missing `:all` bottle warning/).to_stderr
+    end
+
+    it "warns when GitHub rejects the comment" do
+      event_path.write({ repository: { full_name: "Homebrew/homebrew-core" }, pull_request: { number: 123 } }.to_json)
+      allow(GitHub).to receive(:create_issue_comment).and_raise(GitHub::API::Error, "API unavailable")
+
+      expect { command.warn_missing_all_bottle("foo", []) }
+        .to output(/Failed to post missing `:all` bottle warning.*API unavailable/).to_stderr
+    end
+  end
+
   describe "bottle_cmd" do
     subject(:homebrew) { described_class.new(["foo"]) }
 
@@ -663,6 +772,12 @@ RSpec.describe Homebrew::DevCmd::Bottle do
         old_spec = BottleSpecification.new
         old_spec.sha256(big_sur: "f59bc65c91e4e698f6f050e1efea0040f57372d4dcf0996cbb8f97ced320403b")
         expect { homebrew.merge_bottle_spec(valid_keys, old_spec, {}) }.not_to raise_error
+      end
+
+      it "drops a manifest digest that the merged bottles make stale" do
+        old_spec = BottleSpecification.new
+        old_spec.manifest_sha256("c847599789efade500c448e8b302fc9a3f985e1e4370e91b339b839b2205d984")
+        expect(homebrew.merge_bottle_spec([:manifest_sha256], old_spec, {})).to eq [[], []]
       end
 
       it "checks for conflicting root URL" do

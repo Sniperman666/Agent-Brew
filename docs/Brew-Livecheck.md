@@ -22,7 +22,9 @@ When livecheck isn't given instructions for how to check for upstream versions, 
 
 It's sometimes necessary to override this default behaviour to create a working check. If a source doesn't provide the newest version, we need to check a different one. If livecheck doesn't correctly match version text, we need to provide an appropriate regex or `strategy` block.
 
-This can be accomplished by adding a `livecheck` block to the formula/cask/resource. For more information on the available methods, please refer to the [`Livecheck` class](/rubydoc/Livecheck.html) documentation.
+This can be accomplished by adding a `livecheck` block to the formula/cask/resource.
+Calling `livecheck` with or without a block returns the configured `Livecheck` object.
+For more information on the available methods, please refer to the [`Livecheck` class](/rubydoc/Livecheck.html) documentation.
 
 ## Creating a check
 
@@ -280,18 +282,16 @@ You can find more information on the response JSON from this API endpoint in the
 
 #### `Crate` `strategy` block
 
-A `strategy` block for `Crate` receives parsed JSON data from the registry API's `versions` endpoint and either the provided or default strategy regex. The strategy uses the following logic by default, so this `strategy` block may be a good starting point for a modified approach:
+A `strategy` block for `Crate` receives parsed JSON data from the registry sparse index endpoint and either the provided or default strategy regex. The strategy uses the following logic by default, so this `strategy` block may be a good starting point for a modified approach:
 
 ```ruby
 livecheck do
   url :stable
   strategy :crate do |json, regex|
-    json["versions"]&.map do |version|
-      next if version["yanked"]
-      next unless (match = version["num"]&.match(regex))
+    next if json["yanked"]
+    next unless (match = json["vers"]&.match(regex))
 
-      match[1]
-    end
+    match[1]
   end
 end
 ```

@@ -104,6 +104,7 @@ module Homebrew
 
       sig { override.void }
       def run
+        args = self.args
         Formulary.enable_factory_cache!
 
         os_arch_combinations = args.os_arch_combinations
@@ -113,11 +114,13 @@ module Homebrew
         Homebrew.auditing = true
         Utils::Profiling.inject_stats!(FormulaAuditor, /^audit_/) if args.audit_debug?
 
-        strict = args.new? || args.strict?
-        online = args.new? || args.online?
-        tap_audit = args.tap.present?
+        new_formula = args.new?
+        tap_name = args.tap
+        strict = new_formula || args.strict?
+        online = new_formula || args.online?
+        tap_audit = tap_name.present?
         skip_style = args.skip_style? || args.no_named? || tap_audit
-        no_named_args = T.let(false, T::Boolean)
+        no_named_args = args.changed? || (tap_name.blank? && (args.installed? || args.no_named?)) || false
 
         gem_groups = ["audit", "ast"]
         gem_groups << "style" unless skip_style
@@ -132,8 +135,6 @@ module Homebrew
             tap = Tap.from_path(Dir.pwd)
             odie "`brew audit --changed` must be run inside a tap!" if tap.blank?
 
-            no_named_args = true
-
             audit_formulae = []
             audit_casks = []
 
@@ -144,25 +145,23 @@ module Homebrew
               next unless File.exist?(absolute_file)
 
               if tap.formula_file?(file)
-                audit_formulae << Formulary.factory(absolute_file)
+                audit_formulae << Formulary.from_tap_path(absolute_file)
               elsif tap.cask_file?(file) && (cask = cask_for_audit(absolute_file, cask_audit_os, cask_audit_arch))
                 audit_casks << cask
               end
             end
 
             [audit_formulae, audit_casks]
-          elsif args.tap
-            Tap.fetch(args.tap).then do |tap|
+          elsif tap_name
+            Tap.fetch(tap_name).then do |tap|
               [
-                tap.formula_files.map { |path| Formulary.factory(path) },
+                tap.formula_files.map { |path| Formulary.from_path(path) },
                 tap.cask_files.filter_map { |path| cask_for_audit(path, cask_audit_os, cask_audit_arch) },
               ]
             end
           elsif args.installed?
-            no_named_args = true
             [Formula.installed, Cask::Caskroom.casks]
           elsif args.no_named?
-            no_named_args = true
             [Formula.all, Cask::Cask.all]
           else
             if args.named.any? { |named_arg| named_arg.end_with?(".rb") }
@@ -177,41 +176,37 @@ module Homebrew
           end
         end
 
-        if audit_formulae.empty? && audit_casks.empty? && !args.tap
-          ofail "No matching formulae or casks to audit!"
-          return
-        end
+        return ofail "No matching formulae or casks to audit!" if
+          audit_formulae.empty? && audit_casks.empty? && !tap_name
 
         style_files = args.named.to_paths unless skip_style
 
         only_cops = args.only_cops
-        except_cops = args.except_cops
-        style_options = { fix: args.fix?, debug: args.debug?, verbose: args.verbose? }
-
-        if only_cops
-          style_options[:only_cops] = only_cops
-        elsif args.new?
-          nil
-        elsif except_cops
-          style_options[:except_cops] = except_cops
-        elsif !strict
-          style_options[:except_cops] = %w[FormulaAuditStrict]
+        except_cops = if !only_cops && !new_formula
+          args.except_cops || (%w[FormulaAuditStrict] unless strict)
         end
 
         # Run tap audits first
-        named_arg_taps = [*audit_formulae, *audit_casks].map(&:tap).uniq if !args.tap && !no_named_args
+        named_arg_taps = [*audit_formulae, *audit_casks].map(&:tap).uniq if !tap_name && !no_named_args
         tap_problems = Tap.installed.each_with_object({}) do |tap, problems|
-          next if args.tap && tap != args.tap
+          next if tap_name && tap != tap_name
           next if named_arg_taps&.exclude?(tap)
 
-          ta = TapAuditor.new(tap, strict: args.strict?)
-          ta.audit
-
-          problems[[tap.name, tap.path]] = ta.problems if ta.problems.any?
+          errors = TapAuditor.new(tap, strict: args.strict?).tap(&:audit).problems
+          problems[[tap.name, tap.path]] = errors if errors.any?
         end
 
         # Check style in a single batch run up front for performance
-        style_offenses = Style.check_style_json(style_files, **style_options) if style_files
+        if style_files
+          style_offenses = Style.check_style_json(
+            style_files,
+            fix:         args.fix?,
+            except_cops:,
+            only_cops:,
+            debug:       args.debug?,
+            verbose:     args.verbose?,
+          )
+        end
         # load licenses
         spdx_license_data = SPDX.license_data
         spdx_exception_data = SPDX.exception_data
@@ -219,25 +214,25 @@ module Homebrew
         formula_problems = audit_formulae.sort.each_with_object({}) do |f, problems|
           path = f.path
 
-          only = only_cops ? ["style"] : args.only
-          options = {
-            new_formula:         args.new?,
-            strict:,
-            online:,
-            git:                 args.git?,
-            only:,
-            except:              args.except,
-            spdx_license_data:,
-            spdx_exception_data:,
-            style_offenses:      style_offenses&.for_path(f.path),
-            tap_audit:,
-          }.compact
-
           errors = os_arch_combinations.flat_map do |os, arch|
             SimulateSystem.with(os:, arch:) do
               odebug "Auditing Formula #{f} on os #{os} and arch #{arch}"
 
-              audit_proc = proc { FormulaAuditor.new(Formulary.factory(path), **options).tap(&:audit) }
+              audit_proc = proc do
+                FormulaAuditor.new(
+                  Formulary.from_path(path),
+                  new_formula:,
+                  strict:,
+                  online:,
+                  git:                 args.git?,
+                  only:                only_cops ? ["style"] : args.only,
+                  except:              args.except,
+                  style_offenses:      style_offenses&.for_path(path),
+                  tap_audit:,
+                  spdx_license_data:,
+                  spdx_exception_data:,
+                ).tap(&:audit)
+              end
 
               # Audit requires full Ruby source so disable API. We shouldn't do this for taps however so that we
               # don't unnecessarily require a full Homebrew/core clone.
@@ -265,101 +260,120 @@ module Homebrew
         cask_problems = audit_casks.each_with_object({}) do |cask, problems|
           path = cask.sourcefile_path
 
-          errors = os_arch_combinations.flat_map do |os, arch|
-            # Casks have no stanza values for platforms they don't support, so
-            # audit them on one they do instead. `depends_on arch` can differ
-            # between OSes, so read it on the OS being audited.
-            os = :linux if os != :linux && !cask.supports_macos?
-            os = :macos if os == :linux && !cask.supports_linux?
-            cask_archs = SimulateSystem.with(os:, arch:) { Cask::CaskLoader.load(path) }
-                                       .depends_on.arch&.map { |cask_arch| cask_arch[:type] }
-            arch = OnSystem::ARCH_OPTIONS.find { cask_archs.include?(it) } if cask_archs&.exclude?(arch)
-
-            SimulateSystem.with(os:, arch:) do
-              odebug "Auditing Cask #{cask} on os #{os} and arch #{arch}"
-
-              Cask::Auditor.audit(
-                Cask::CaskLoader.load(path),
-                # For switches, we add `|| nil` so that `nil` will be passed
-                # instead of `false` if they aren't set.
-                # This way, we can distinguish between "not set" and "set to false".
-                audit_online:   args.online? || nil,
-                audit_strict:   args.strict? || nil,
-
-                audit_signing:  nil,
-                audit_new_cask: args.new? || nil,
-                audit_fix:      args.fix? || nil,
-                any_named_args: !no_named_args,
-                only:           args.only || [],
-                except:         args.except || [],
-              ).to_a
-            end
-          end.uniq
+          errors = audit_cask(cask, os_arch_combinations, no_named_args:)
 
           problems[[cask.full_name, path]] = errors if errors.any?
         end
 
-        print_problems(tap_problems)
-        print_problems(formula_problems)
-        print_problems(cask_problems)
+        [tap_problems, formula_problems, cask_problems].each { |problems| print_problems(problems) }
 
-        tap_count = tap_problems.keys.count
-        formula_count = formula_problems.keys.count
-        cask_count = cask_problems.keys.count
+        problem_groups = { formula: formula_problems, cask: cask_problems, tap: tap_problems }
 
-        corrected_problem_count = (formula_problems.values + cask_problems.values)
-                                  .sum { |problems| problems.count { |problem| problem.fetch(:corrected) } }
+        corrected_count = (formula_problems.values + cask_problems.values)
+                          .sum { |problems| problems.count { |problem| problem.fetch(:corrected) } }
 
-        tap_problem_count = tap_problems.sum { |_, problems| problems.count }
-        formula_problem_count = formula_problems.sum { |_, problems| problems.count }
-        cask_problem_count = cask_problems.sum { |_, problems| problems.count }
-        total_problems_count = formula_problem_count + cask_problem_count + tap_problem_count
+        total_problems_count = problem_groups.values.sum { |problems| problems.values.sum(&:length) }
+        return if total_problems_count.zero?
 
-        if total_problems_count.positive?
-          errors_summary = Utils.pluralize("problem", total_problems_count, include_count: true)
+        errors_summary = format_problem_summary(total_problems_count, corrected_count,
+                                                problem_groups.transform_values(&:length))
 
-          error_sources = []
-          error_sources << Utils.pluralize("formula", formula_count, include_count: true) if formula_count.positive?
-          error_sources << Utils.pluralize("cask", cask_count, include_count: true) if cask_count.positive?
-          error_sources << Utils.pluralize("tap", tap_count, include_count: true) if tap_count.positive?
-
-          errors_summary += " in #{Utils::Text.to_sentence(error_sources)}" if error_sources.any?
-
-          errors_summary += " detected"
-
-          if corrected_problem_count.positive?
-            errors_summary +=
-              ", #{Utils.pluralize("problem", corrected_problem_count, include_count: true)} corrected"
-          end
-
-          # Succeed when everything was corrected, as `brew style --fix` does.
-          if total_problems_count == corrected_problem_count
-            opoo "#{errors_summary}."
-          else
-            ofail "#{errors_summary}."
-          end
+        # Succeed when everything was corrected, as `brew style --fix` does.
+        if total_problems_count == corrected_count
+          opoo "#{errors_summary}."
+        else
+          ofail "#{errors_summary}."
         end
 
         return unless GitHub::Actions.env_set?
 
-        annotations = formula_problems.merge(cask_problems).flat_map do |(_, path), problems|
-          problems.reject { |problem| problem[:corrected] }.map do |problem|
-            GitHub::Actions::Annotation.new(
+        formula_problems.merge(cask_problems).each do |(_, path), problems|
+          problems.each do |problem|
+            next if problem[:corrected]
+
+            annotation = GitHub::Actions::Annotation.new(
               :error,
               problem[:message],
               file:   path,
               line:   problem[:location]&.line,
               column: problem[:location]&.column,
             )
+            puts annotation if annotation.relevant?
           end
-        end.compact
-
-        annotations.each do |annotation|
-          puts annotation if annotation.relevant?
         end
       end
 
+      sig { params(total: Integer, corrected: Integer, sources: T::Hash[Symbol, Integer]).returns(String) }
+      def format_problem_summary(total, corrected, sources)
+        errors_summary = Utils.pluralize("problem", total, include_count: true)
+
+        error_sources = sources.filter_map do |type, count|
+          Utils.pluralize(type.to_s, count, include_count: true) unless count.zero?
+        end
+
+        errors_summary += " in #{Utils::Text.to_sentence(error_sources)}" if error_sources.any?
+
+        errors_summary += " detected"
+
+        if corrected.positive?
+          errors_summary += ", #{Utils.pluralize("problem", corrected, include_count: true)} corrected"
+        end
+
+        errors_summary
+      end
+
+      sig {
+        params(cask: Cask::Cask, os_arch_combinations: T::Array[[Symbol, Symbol]], no_named_args: T::Boolean)
+          .returns(T::Array[Cask::Audit::Error])
+      }
+      def audit_cask(cask, os_arch_combinations, no_named_args:)
+        os_arch_combinations.flat_map do |os, arch|
+          # Casks have no stanza values for platforms they don't support, so
+          # audit them on one they do instead. `depends_on arch` can differ
+          # between OSes, so read it on the OS being audited.
+          os = :linux if os != :linux && !cask.supports_macos?
+          os = :macos if os == :linux && !cask.supports_linux?
+          cask_archs = SimulateSystem.with(os:, arch:) { reload_cask(cask) }
+                                     .depends_on.arch&.map { |cask_arch| cask_arch[:type] }
+          arch = OnSystem::ARCH_OPTIONS.find { cask_archs.include?(it) } if cask_archs&.exclude?(arch)
+
+          SimulateSystem.with(os:, arch:) do
+            odebug "Auditing Cask #{cask} on os #{os} and arch #{arch}"
+
+            Cask::Auditor.audit(
+              reload_cask(cask),
+              # For switches, we add `|| nil` so that `nil` will be passed
+              # instead of `false` if they aren't set.
+              # This way, we can distinguish between "not set" and "set to false".
+              audit_online:   args.online? || nil,
+              audit_strict:   args.strict? || nil,
+
+              audit_signing:  nil,
+              audit_new_cask: args.new? || nil,
+              audit_fix:      args.fix? || nil,
+              any_named_args: !no_named_args,
+              only:           args.only || [],
+              except:         args.except || [],
+            ).to_a
+          end
+        end.uniq
+      end
+
       private
+
+      sig { params(cask: Cask::Cask).returns(Cask::Cask) }
+      def reload_cask(cask)
+        path = cask.sourcefile_path
+        raise Cask::CaskUnavailableError.new(cask.token, "No source file is available for audit.") if path.nil?
+
+        if cask.loaded_from_metadata?
+          Cask::CaskLoader.load_from_installed_caskfile(path)
+        elsif args.fix? || cask.loaded_from_api?
+          Cask::CaskLoader.from_path(path)
+        else
+          cask.refresh_copy
+        end
+      end
 
       sig {
         params(
@@ -373,7 +387,7 @@ module Homebrew
           return if Utils::AST::CaskAST.new(Pathname(path).read).depends_on_macos?
 
           cask = SimulateSystem.with(os: :macos, arch: cask_audit_arch) do
-            loaded_cask = Cask::CaskLoader.load(path)
+            loaded_cask = Cask::CaskLoader.from_path(path)
             loaded_cask if loaded_cask.supports_linux?
           end
           return unless cask
@@ -382,7 +396,7 @@ module Homebrew
           return cask
         end
 
-        SimulateSystem.with(os: cask_audit_os, arch: cask_audit_arch) { Cask::CaskLoader.load(path) }
+        SimulateSystem.with(os: cask_audit_os, arch: cask_audit_arch) { Cask::CaskLoader.from_path(path) }
       end
 
       sig {
@@ -395,7 +409,15 @@ module Homebrew
       }
       def print_problems(results)
         results.each do |(name, path), problems|
-          problem_lines = format_problem_lines(problems)
+          problem_lines = problems.map do |problem|
+            status = " #{Formatter.success("[corrected]")}" if problem.fetch(:corrected)
+            location = problem.fetch(:location)
+            if location
+              location = "#{location.line&.to_s&.prepend("line ")}#{location.column&.to_s&.prepend(", col ")}: "
+            end
+            message = problem.fetch(:message)
+            "* #{location}#{message.chomp.gsub("\n", "\n    ")}#{status}"
+          end
 
           if args.display_filename?
             problem_lines.each do |l|
@@ -404,19 +426,6 @@ module Homebrew
           else
             puts name, problem_lines.map { |l| l.dup.prepend("  ") }
           end
-        end
-      end
-
-      sig { params(problems: T::Array[T::Hash[Symbol, T.untyped]]).returns(T::Array[String]) }
-      def format_problem_lines(problems)
-        problems.map do |problem|
-          status = " #{Formatter.success("[corrected]")}" if problem.fetch(:corrected)
-          location = problem.fetch(:location)
-          if location
-            location = "#{location.line&.to_s&.prepend("line ")}#{location.column&.to_s&.prepend(", col ")}: "
-          end
-          message = problem.fetch(:message)
-          "* #{location}#{message.chomp.gsub("\n", "\n    ")}#{status}"
         end
       end
     end

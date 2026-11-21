@@ -92,22 +92,22 @@ module SharedAudits
         break unless result.status.success?
 
         parsed = Utils::Curl.parse_curl_output(result.stdout)
-        case parsed.fetch(:responses).last&.fetch(:status_code).to_i
-        when 200
-          registered_on = begin
-            events = JSON.parse(parsed.fetch(:body)).fetch("events", [])
-            registration = events.find { |event| event["eventAction"] == "registration" }
-            Date.parse(registration.fetch("eventDate")) unless registration.nil?
-          rescue JSON::ParserError, KeyError, TypeError, Date::Error
-            nil
-          end
-          registered_domain = candidate unless registered_on.nil?
-          break
-        when 400..499
+        status_code = parsed.fetch(:responses).last&.fetch(:status_code).to_i
+        if (400..499).cover?(status_code)
           labels.shift
-        else
-          break
+          next
         end
+        break if status_code != 200
+
+        registered_on = begin
+          events = JSON.parse(parsed.fetch(:body)).fetch("events", [])
+          registration = events.find { |event| event["eventAction"] == "registration" }
+          Date.parse(registration.fetch("eventDate")) unless registration.nil?
+        rescue JSON::ParserError, KeyError, TypeError, Date::Error
+          nil
+        end
+        registered_domain = candidate unless registered_on.nil?
+        break
       end
     end
 
@@ -572,17 +572,18 @@ module SharedAudits
 
   sig { params(formula_or_cask: T.any(Formula, Cask::Cask)).returns(T.nilable(String)) }
   def self.check_deprecate_disable_reason(formula_or_cask)
-    return if !formula_or_cask.deprecated? && !formula_or_cask.disabled?
-
-    reason = formula_or_cask.deprecated? ? formula_or_cask.deprecation_reason : formula_or_cask.disable_reason
-    return unless reason.is_a?(Symbol)
-
     reasons = if formula_or_cask.is_a?(Formula)
       DeprecateDisable::FORMULA_DEPRECATE_DISABLE_REASONS
     else
       DeprecateDisable::CASK_DEPRECATE_DISABLE_REASONS
     end
 
-    "#{reason} is not a valid deprecate! or disable! reason" unless reasons.include?(reason)
+    invalid_reason = [formula_or_cask.deprecate_args, formula_or_cask.disable_args].filter_map do |args|
+      reason = args&.fetch(:because)
+      reason if reason.is_a?(Symbol) && reasons.exclude?(reason)
+    end.first
+    return if invalid_reason.nil?
+
+    "#{invalid_reason} is not a valid deprecate! or disable! reason"
   end
 end

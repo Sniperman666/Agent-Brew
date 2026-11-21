@@ -127,7 +127,6 @@ module Homebrew
             cd dir do
               current_branch_head = ENV["GITHUB_SHA"] || tap.git_head
               original_commit = if args.no_cherry_pick?
-                # TODO: Handle the case where `merge-base` returns multiple commits.
                 Utils.safe_popen_read("git", "-C", tap.path, "merge-base", "origin/HEAD",
                                       current_branch_head).strip
               else
@@ -249,7 +248,7 @@ module Homebrew
       def get_package(tap, subject_name, subject_path, content)
         if subject_path.to_s.start_with?("#{tap.cask_dir}/")
           cask = begin
-            Cask::CaskLoader.load(content.dup)
+            Cask::CaskLoader.from_content(content.dup)
           rescue Cask::CaskUnavailableError
             nil
           end
@@ -504,13 +503,6 @@ module Homebrew
 
         return false if labels.include?("CI-syntax-only") || labels.include?("CI-no-bottles")
 
-        changed_packages(tap, original_commit).any? do |f|
-          !f.instance_of?(Cask::Cask)
-        end
-      end
-
-      sig { params(tap: Tap, original_commit: String).returns(T::Array[T.any(Formula, Cask::Cask)]) }
-      def changed_packages(tap, original_commit)
         formulae = Utils.popen_read("git", "-C", tap.path, "diff-tree",
                                     "-r", "--name-only", "--diff-filter=AM",
                                     original_commit, "HEAD", "--", tap.formula_dir)
@@ -539,7 +531,9 @@ module Homebrew
             nil
           end
         end
-        formulae + casks
+        (formulae + casks).any? do |f|
+          !f.instance_of?(Cask::Cask)
+        end
       end
 
       sig { params(repo: String, pull_request: String).void }

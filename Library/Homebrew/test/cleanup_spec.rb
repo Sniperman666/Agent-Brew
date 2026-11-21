@@ -187,6 +187,20 @@ RSpec.describe Homebrew::Cleanup do
       cleanup.clean!(periodic: true)
     end
 
+    it "autoremoves by default" do
+      expect(described_class).to receive(:autoremove)
+
+      cleanup.clean!
+    end
+
+    it "doesn't autoremove with `HOMEBREW_NO_AUTOREMOVE`" do
+      ENV["HOMEBREW_NO_AUTOREMOVE"] = "1"
+
+      expect(described_class).not_to receive(:autoremove)
+
+      cleanup.clean!
+    end
+
     it "removes .DS_Store and lock files" do
       cleanup.clean!
 
@@ -239,11 +253,51 @@ RSpec.describe Homebrew::Cleanup do
       (HOMEBREW_CELLAR/"untrusted/1.0").mkpath
 
       expect(Formulary).to receive(:from_rack).with(HOMEBREW_CELLAR/"untrusted", from_cache: true)
-                                              .and_raise(Homebrew::UntrustedTapError)
+                                              .and_raise(Homebrew::UntrustedTapError, "untrusted tap")
 
       expect { cleanup.cleanup_cache([{ path: cache_file, type: nil }]) }
-        .to output(/Skipping untrusted: tap formula is not trusted/).to_stderr
+        .to output(/untrusted tap/).to_stderr
       expect(cache_file).to exist
+    end
+
+    it "warns once about an untrusted formula with several cache files" do
+      cache_files = %w[1.0 2.0].map { |version| HOMEBREW_CACHE/"untrusted-twice--#{version}" }
+      cache_files.each { |cache_file| cache_file.write "cached" }
+      (HOMEBREW_CELLAR/"untrusted-twice/2.0").mkpath
+
+      allow(Formulary).to receive(:from_rack).with(HOMEBREW_CELLAR/"untrusted-twice", from_cache: true)
+                                             .and_raise(Homebrew::UntrustedTapError, "untrusted tap")
+
+      expect { cleanup.cleanup_cache(cache_files.map { |path| { path:, type: nil } }) }
+        .to output("Warning: untrusted tap\n").to_stderr
+    end
+
+    it "warns once about an untrusted cask with several cache files" do
+      Cask::Cache.path.mkpath
+      cache_files = %w[1.0 2.0].map { |version| Cask::Cache.path/"untrusted-cask--#{version}.zip" }
+      cache_files.each { |cache_file| cache_file.write "cached" }
+
+      allow(Cask::CaskLoader).to receive(:load_from_name).with("untrusted-cask", warn: false)
+                                                         .and_raise(Homebrew::UntrustedTapError, "untrusted tap")
+
+      expect { cleanup.cleanup_cache(cache_files.map { |path| { path:, type: :cask } }) }
+        .to output("Warning: untrusted tap\n").to_stderr
+    end
+
+    it "warns once about an untrusted formula with several cached API sources" do
+      cache_files = %w[abc123 def456].map do |git_head|
+        HOMEBREW_CACHE/"api-source/thirdparty/homebrew-foo/#{git_head}/Formula/untrusted.rb"
+      end
+      cache_files.each do |cache_file|
+        cache_file.dirname.mkpath
+        cache_file.write "cached"
+      end
+
+      allow(Formulary).to receive(:factory).with("thirdparty/homebrew-foo/untrusted")
+                                           .and_raise(Homebrew::UntrustedTapError, "untrusted tap")
+
+      expect { cleanup.cleanup_cache(cache_files.map { |path| { path:, type: :api_source } }) }
+        .to output("Warning: untrusted tap\n").to_stderr
     end
 
     context "when it can't remove a keg" do
@@ -290,7 +344,7 @@ RSpec.describe Homebrew::Cleanup do
       allow(Utils::Autoremove).to receive(:removable_formulae).with([removable_formula],
                                                                     []).and_return([removable_formula])
       allow(InstalledDependents).to receive(:find_some_installed_dependents)
-        .with([removable_keg])
+        .with([removable_keg], casks: [], formulae: [removable_formula])
         .and_return([[removable_keg], ["pango"]])
     end
 
@@ -298,6 +352,194 @@ RSpec.describe Homebrew::Cleanup do
       expect(Homebrew::Uninstall).not_to receive(:uninstall_kegs)
 
       expect { described_class.autoremove }.not_to output.to_stdout
+    end
+
+    context "with the real autoremove logic" do
+      let(:source_built_dep) { installed_formula("cmake") }
+      let(:bottled_dep) { installed_formula("cmake", poured: true) }
+
+      def installed_formula(name, poured: false, usable_bottle: true, requested: false, pinned: false,
+                            runtime: [], build: [])
+        tab = instance_double(Tab, runtime_dependencies: runtime.map { |dep| { "full_name" => dep } },
+                                   poured_from_bottle: poured, installed_on_request: requested,
+                                   installed_on_request_present?: true)
+        deps = build.map { |dep| instance_double(Dependency, name: dep.name, build?: true, to_formula: dep) }
+        keg = instance_double(Keg, name:, tab:)
+        instance_double(Formula, name:, full_name: name, possible_names: [name], aliases: [], deps:, pinned?: pinned,
+                                 bottled?: usable_bottle, pour_bottle?: true,
+                                 installed_runtime_formula_dependencies: [],
+                                 any_installed_keg: keg, installed_kegs: [keg])
+      end
+
+      def installed_formulae(*formulae)
+        allow(Formula).to receive(:installed).and_return(formulae)
+      end
+
+      def required_by_installed_dependents(formula)
+        allow(InstalledDependents).to receive(:find_some_installed_dependents)
+          .and_return([[formula.any_installed_keg], ["dependent"]])
+      end
+
+      def listed_in_no_cleanup_formulae(formula)
+        allow(Homebrew::EnvConfig).to receive(:no_cleanup_formulae).and_return(formula.name)
+        allow(described_class).to receive(:skip_clean_formula?) { |other| other.name == formula.name }
+      end
+
+      def needed_by_cask(formula)
+        allow(Cask::Caskroom).to receive(:casks).and_return([Cask::CaskLoader.from_content(<<~RUBY)])
+          cask "red" do
+            depends_on formula: "#{formula.name}"
+          end
+        RUBY
+      end
+
+      before do
+        allow(Utils::Autoremove).to receive(:removable_formulae).and_call_original
+        allow(InstalledDependents).to receive(:find_some_installed_dependents).and_return(nil)
+      end
+
+      context "when nothing installed needs a formula" do
+        it "removes a bottled runtime dependency only needed by a formula built from source" do
+          installed_formulae(installed_formula("bar", runtime: ["foo"]), installed_formula("foo", poured: true))
+
+          expect { described_class.autoremove(dry_run: true) }
+            .to output(/Would autoremove 2 unneeded formulae:\nbar\nfoo\n\z/).to_stdout
+        end
+
+        it "removes an unused bottle and its build dependency built from source" do
+          installed_formulae(installed_formula("app", poured: true, build: [source_built_dep]), source_built_dep)
+
+          expect { described_class.autoremove(dry_run: true) }
+            .to output(/Would autoremove 2 unneeded formulae:\napp\ncmake\n\z/).to_stdout
+        end
+
+        it "removes an unused formula without a usable bottle and its build dependency" do
+          app = installed_formula("app", poured: true, usable_bottle: false, build: [bottled_dep])
+          installed_formulae(app, bottled_dep)
+
+          expect { described_class.autoremove(dry_run: true) }
+            .to output(/Would autoremove 2 unneeded formulae:\napp\ncmake\n\z/).to_stdout
+        end
+
+        it "includes dependencies made unneeded by the uninstall of a formula and cask" do
+          app = installed_formula("app", requested: true, runtime: ["formula-dep"])
+          formula_dep = installed_formula("formula-dep", poured: true)
+          cask_dep = installed_formula("cask-dep", poured: true)
+          cask = Cask::CaskLoader.from_content(<<~RUBY)
+            cask "red" do
+              depends_on formula: "cask-dep"
+            end
+          RUBY
+          installed_formulae(app, formula_dep, cask_dep)
+          allow(Cask::Caskroom).to receive(:casks).and_return([cask])
+          expect(InstalledDependents).to receive(:find_some_installed_dependents)
+            .with(anything, casks: [cask], formulae: [formula_dep, cask_dep])
+            .and_return(nil)
+
+          expect do
+            described_class.autoremove(dry_run: true, removed_kegs: [app.any_installed_keg], removed_casks: [cask])
+          end.to output(/Would autoremove 2 unneeded formulae:\ncask-dep\nformula-dep\n\z/).to_stdout
+        end
+
+        it "keeps dependencies when a formula has another installed version" do
+          app = installed_formula("app", requested: true, runtime: ["foo"])
+          another_keg = instance_double(Keg, name: "app", tab: app.any_installed_keg.tab)
+          allow(app).to receive(:installed_kegs).and_return([app.any_installed_keg, another_keg])
+          installed_formulae(app, installed_formula("foo", poured: true))
+
+          expect do
+            described_class.autoremove(dry_run: true, removed_kegs: [app.any_installed_keg])
+          end.not_to output.to_stdout
+        end
+      end
+
+      context "when a formula has a usable bottle" do
+        it "keeps a build dependency built from source of a requested bottle" do
+          installed_formulae(installed_formula("app", poured: true, requested: true, build: [source_built_dep]),
+                             source_built_dep)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+
+        it "keeps a build dependency built from source of a bottle a cask needs" do
+          needed = installed_formula("needed", poured: true, build: [source_built_dep])
+          installed_formulae(needed, source_built_dep)
+          needed_by_cask(needed)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+      end
+
+      context "when an upgrade would build from source" do
+        it "keeps the build dependency of a requested formula built from source" do
+          installed_formulae(installed_formula("app", requested: true, build: [bottled_dep]), bottled_dep)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+
+        it "keeps the build dependency of a runtime dependency built from source" do
+          app = installed_formula("app", poured: true, requested: true, runtime: ["dep"])
+          installed_formulae(app, installed_formula("dep", build: [source_built_dep]), source_built_dep)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+      end
+
+      context "when a formula is required by installed dependents" do
+        it "keeps the build dependency of a formula built from source" do
+          bar = installed_formula("bar", build: [source_built_dep])
+          installed_formulae(bar, source_built_dep)
+          required_by_installed_dependents(bar)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+
+        it "keeps the runtime dependency of a bottle" do
+          bar = installed_formula("bar", poured: true, runtime: ["libfoo"])
+          installed_formulae(bar, installed_formula("libfoo", poured: true))
+          required_by_installed_dependents(bar)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+
+        it "keeps a formula whose keg is installed under an alias" do
+          bar = installed_formula("bar", poured: true)
+          allow(bar.any_installed_keg).to receive(:name).and_return("bar-alias")
+          installed_formulae(bar)
+          required_by_installed_dependents(bar)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+      end
+
+      context "when a formula is in `HOMEBREW_NO_CLEANUP_FORMULAE`" do
+        it "keeps a bottled build dependency" do
+          bar = installed_formula("bar", build: [bottled_dep])
+          installed_formulae(bar, bottled_dep)
+          listed_in_no_cleanup_formulae(bar)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+      end
+
+      context "when a cask needs a formula" do
+        it "keeps a bottled build dependency of a formula built from source" do
+          needed = installed_formula("needed", build: [bottled_dep])
+          installed_formulae(needed, bottled_dep)
+          needed_by_cask(needed)
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+      end
+
+      context "when a formula is pinned" do
+        it "keeps a bottle and its runtime dependency" do
+          installed_formulae(installed_formula("pinned", poured: true, pinned: true, runtime: ["libfoo"]),
+                             installed_formula("libfoo", poured: true))
+
+          expect { described_class.autoremove(dry_run: true) }.not_to output.to_stdout
+        end
+      end
     end
   end
 
@@ -333,6 +575,60 @@ RSpec.describe Homebrew::Cleanup do
       cleanup.prune_prefix_symlinks_and_directories
       expect(dir).not_to exist
       expect(file).to exist
+    end
+
+    context "when libexec exists" do
+      let(:libexec) { HOMEBREW_PREFIX/"libexec" }
+      let(:link) { libexec/"container" }
+
+      before do
+        libexec.mkpath
+      end
+
+      after do
+        FileUtils.rm_rf libexec
+      end
+
+      it "keeps the empty directory" do
+        cleanup.prune_prefix_symlinks_and_directories
+
+        expect(libexec).to be_a_directory
+      end
+
+      it "removes broken symlinks without removing libexec" do
+        link.make_relative_symlink(HOMEBREW_CELLAR/"container/1.0/libexec")
+
+        cleanup.prune_prefix_symlinks_and_directories
+
+        expect(libexec.children).to be_empty
+      end
+
+      it "keeps valid symlinks and user files" do
+        plugins = libexec/"container/plugins"
+        plugins.mkpath
+        (plugins/"custom").write "plugin"
+        (plugins/"linked").make_relative_symlink(plugins/"custom")
+
+        cleanup.prune_prefix_symlinks_and_directories
+
+        expect(plugins.children).to contain_exactly(plugins/"custom", plugins/"linked")
+      end
+
+      it "reports broken symlinks during a dry run" do
+        link.make_relative_symlink(HOMEBREW_CELLAR/"container/1.0/libexec")
+
+        expect do
+          described_class.new(dry_run: true).prune_prefix_symlinks_and_directories
+        end.to output("Would remove (broken link): #{link}\n").to_stdout
+      end
+
+      it "keeps broken symlinks during a dry run" do
+        link.make_relative_symlink(HOMEBREW_CELLAR/"container/1.0/libexec")
+
+        described_class.new(dry_run: true).prune_prefix_symlinks_and_directories
+
+        expect(link).to be_a_symlink
+      end
     end
 
     context "when nested directories exist with only broken symlinks" do
@@ -706,12 +1002,27 @@ RSpec.describe Homebrew::Cleanup do
   end
 
   describe "::cleanup_cache" do
-    context "with cask cache names", :cask do
+    context "with cask cache names", :cask, :trust_store do
       before do
         Cask::Cache.path.mkpath
       end
 
       test_each([false, true]) do |dry_run|
+        it "preserves downloads for untrusted casks with dry_run=#{dry_run}" do
+          ENV["HOMEBREW_REQUIRE_TAP_TRUST"] = "1"
+          tap = Tap.fetch("thirdparty", "foo")
+          tap.cask_dir.mkpath
+          (tap.cask_dir/"untrusted-cask.rb").write 'raise "untrusted cask evaluated"'
+          download = Cask::Cache.path/"untrusted-cask--1.0.zip"
+          FileUtils.touch download
+
+          described_class.new(dry_run:).cleanup_cache
+
+          expect(download).to exist
+        ensure
+          FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+        end
+
         it "does not evaluate cask source in cache names with dry_run=#{dry_run}" do
           [
             'cask "cache-name" do HOMEBREW_CACHE.join("evaluated").write("yes") end',
@@ -1051,9 +1362,32 @@ RSpec.describe Homebrew::Cleanup do
       expect(source_file).not_to exist
     end
 
-    context "with formula cache names", :no_api do
+    context "with formula cache names", :no_api, :trust_store do
       def cleanup_cache_file(cache_file, dry_run:)
         described_class.new(dry_run:).cleanup_cache([{ path: cache_file, type: nil }], cleanup_unreferenced: false)
+      end
+
+      test_each([false, true].product(%w[
+        untrusted--1.0.tar.gz
+        untrusted_bottle_manifest--1.0.bottle_manifest.json
+        api-source/thirdparty/homebrew-foo/abc123/Formula/untrusted.rb
+      ])) do |(dry_run, name)|
+        it "preserves untrusted formula cache #{name} with dry_run=#{dry_run}" do
+          ENV["HOMEBREW_REQUIRE_TAP_TRUST"] = "1"
+          tap = Tap.fetch("thirdparty", "foo")
+          tap.formula_dir.mkpath
+          (tap.formula_dir/"untrusted.rb").write 'raise "untrusted formula evaluated"'
+          (HOMEBREW_CELLAR/"untrusted/1.0").mkpath
+          cache_file = HOMEBREW_CACHE/name
+          cache_file.dirname.mkpath
+          FileUtils.touch cache_file
+
+          described_class.new(dry_run:).cleanup_cache
+
+          expect(cache_file).to exist
+        ensure
+          FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+        end
       end
 
       test_each([false, true].product(%w[

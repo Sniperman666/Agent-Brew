@@ -184,7 +184,8 @@ module Homebrew
         # Disable default handling of `--help` switch.
         @parser.base.long.delete("help")
 
-        @args = T.let((cmd.args_class || Args).new, Args)
+        args = (cmd.args_class || Args).new
+        @args = T.let(args, Args)
 
         @command_name = T.let(cmd.command_name, String)
         @is_dev_cmd = T.let(cmd.dev_cmd?, T::Boolean)
@@ -209,6 +210,7 @@ module Homebrew
         @usage_banner = T.let(nil, T.nilable(String))
         @hide_from_man_page = T.let(false, T::Boolean)
         @formula_options = T.let(false, T::Boolean)
+        @formula_options_bottles = T.let(false, T::Boolean)
         @cask_options = T.let(false, T::Boolean)
         @subcommands = T.let([], T::Array[Subcommand])
         @current_subcommands = T.let(nil, T.nilable(T::Array[String]))
@@ -239,7 +241,7 @@ module Homebrew
 
         hidden = true if odisabled || odeprecated
 
-        description = option_description(description, *names, hidden:)
+        description = option_description(description, names, hidden:)
         env, counterpart = env
         if env
           env_hidden = Homebrew::EnvConfig.hidden?(Homebrew::EnvConfig::ENVS.fetch(:"HOMEBREW_#{env.upcase}",
@@ -253,7 +255,7 @@ module Homebrew
           end
           description += " Enabled by default if `$HOMEBREW_#{env.upcase}` is set#{affix}"
         end
-        process_option(*names, description, type: :switch, hidden:, subcommands:)
+        process_option(names, description, type: :switch, hidden:, subcommands:)
 
         @parser.public_send(method, *names, *wrap_option_desc(description)) do |value|
           # This odeprecated should stick around indefinitely.
@@ -263,7 +265,7 @@ module Homebrew
           end
           value = true if names.none? { |name| name.start_with?("--[no-]") }
 
-          set_switch(*names, value:, from: :args)
+          set_switch(names, value:, from: :args)
         end
 
         names.each do |name|
@@ -272,7 +274,7 @@ module Homebrew
 
         env_value = value_for_env(env)
         value = env_value&.present?
-        set_switch(*names, value:, from: :env) unless value.nil?
+        set_switch(names, value:, from: :env) unless value.nil?
       end
       alias switch_option switch
 
@@ -329,8 +331,8 @@ module Homebrew
       }
       def comma_array(name, description: nil, hidden: false, subcommands: nil)
         name = name.chomp "="
-        description = option_description(description, name, hidden:)
-        process_option(name, description, type: :comma_array, hidden:, subcommands:)
+        description = option_description(description, [name], hidden:)
+        process_option([name], description, type: :comma_array, hidden:, subcommands:)
         @parser.on(name, OptionParser::REQUIRED_ARGUMENT, Array, *wrap_option_desc(description)) do |list|
           option_name = option_to_name(name)
           @option_sources[option_name] = :args
@@ -353,11 +355,11 @@ module Homebrew
         end
         names.map! { |name| name.chomp "=" }
         hidden = true if odeprecated || odisabled
-        description = option_description(description, *names, hidden:)
+        description = option_description(description, names, hidden:)
         if odisabled
           description += " (disabled#{"; replaced by #{replacement}" if replacement.present?})"
         else
-          process_option(*names, description, type: flag_type, hidden:, subcommands:)
+          process_option(names, description, type: flag_type, hidden:, subcommands:)
         end
         @parser.on(*names, *wrap_option_desc(description), required) do |option_value|
           # This odisabled should stick around indefinitely.
@@ -405,17 +407,12 @@ module Homebrew
         end
       end
 
-      sig { params(names: String).returns(T.nilable(String)) }
-      def option_to_description(*names)
-        names.map { |name| name.to_s.sub(/\A--?/, "").tr("-", " ") }.max
-      end
-
-      sig { params(description: T.nilable(String), names: String, hidden: T::Boolean).returns(String) }
-      def option_description(description, *names, hidden: false)
+      sig { params(description: T.nilable(String), names: T::Array[String], hidden: T::Boolean).returns(String) }
+      def option_description(description, names, hidden: false)
         return HIDDEN_DESC_PLACEHOLDER if hidden
         return description if description.present?
 
-        option_to_description(*names)
+        names.map { |name| name.to_s.sub(/\A--?/, "").tr("-", " ") }.max || ""
       end
 
       sig {
@@ -457,19 +454,20 @@ module Homebrew
         [remaining, non_options]
       end
 
-      sig { params(argv: T::Array[String], ignore_invalid_options: T::Boolean).returns(Args) }
-      def parse(argv = ARGV.freeze, ignore_invalid_options: false)
+      T::Sig::WithoutRuntime.sig { params(argv: T::Array[String], ignore_invalid_options: T::Boolean, formula: T.nilable(Formula)).returns(Args) }
+      def parse(argv = ARGV.freeze, ignore_invalid_options: false, formula: nil)
         raise "Arguments were already parsed!" if @args_parsed
 
         # If we accept formula options, but the command isn't scoped only
         # to casks, parse once allowing invalid options so we can get the
         # remaining list containing formula names.
-        if @formula_options && !only_casks?(argv)
+        if @formula_options && !argv.intersect?(["--casks", "--cask"])
           remaining, non_options = parse_remaining(argv, ignore_invalid_options: true)
 
           argv = [*remaining, "--", *non_options]
 
-          formulae(argv).each do |f|
+          option_formulae = formula ? [formula] : formulae(argv)
+          option_formulae.each do |f|
             next if f.options.empty?
 
             f.options.each do |o|
@@ -498,15 +496,37 @@ module Homebrew
           if @subcommands.present? && named_args.present?
             subcommand_arg = named_args.fetch(0)
             if (subcommand = subcommand_for_name(subcommand_arg)) && subcommand.alias_options.key?(subcommand_arg)
-              set_switch(subcommand.alias_options.fetch(subcommand_arg), value: true, from: :args)
+              set_switch([subcommand.alias_options.fetch(subcommand_arg)], value: true, from: :args)
             end
           end
           unless @is_dev_cmd
             set_default_options
             validate_options
           end
-          check_constraint_violations(named_args)
-          check_named_args(named_args)
+          @conflicts.each do |mutually_exclusive_options_group|
+            @constraints.each do |p, s, _subcommands|
+              next unless Set[p, s].subset?(mutually_exclusive_options_group.to_set)
+
+              raise InvalidConstraintError.new(p, s)
+            end
+          end
+          check_conflicts
+          constraint_subcommand = subcommand_name(named_args)
+          @constraints.each do |primary, secondary, subcommands|
+            next if subcommands.present? &&
+                    (constraint_subcommand.nil? || subcommands.exclude?(constraint_subcommand))
+
+            primary_passed = option_passed?(primary)
+            secondary_passed = option_passed?(secondary)
+
+            next if !secondary_passed || (primary_passed && secondary_passed)
+
+            primary = name_to_option(primary)
+            secondary = name_to_option(secondary)
+
+            raise OptionConstraintError.new(primary, secondary, missing: true)
+          end
+          check_named_args_count(named_args, @named_args_type, @min_named_args, @max_named_args)
           check_subcommand_violations(named_args)
         end
 
@@ -613,9 +633,10 @@ module Homebrew
         @cask_options = true
       end
 
-      sig { void }
-      def formula_options
+      sig { params(bottles: T::Boolean).void }
+      def formula_options(bottles: false)
         @formula_options = true
+        @formula_options_bottles = bottles
       end
 
       sig {
@@ -774,75 +795,81 @@ module Homebrew
       private
 
       sig { returns(String) }
-      def generate_usage_banner
-        command_names = ["`#{@command_name}`"]
-        aliases_to_skip = %w[instal uninstal]
-        command_names += Commands::HOMEBREW_INTERNAL_COMMAND_ALIASES.filter_map do |command_alias, command|
-          next if aliases_to_skip.include? command_alias
-
-          "`#{command_alias}`" if command == @command_name
-        end.sort
-
-        options = if @non_global_processed_options.empty?
-          ""
-        elsif @non_global_processed_options.count > 2
-          " [<options>]"
-        else
-          required_argument_types = [:required_flag, :comma_array]
-          @non_global_processed_options.map do |option, type|
-            next " [`#{option}=`]" if required_argument_types.include? type
-
-            " [`#{option}`]"
-          end.join
-        end
-
-        named_args = ""
-        if @named_args_type.present? && @named_args_type != :none
-          arg_type = if @named_args_type.is_a? Array
-            types = @named_args_type.filter_map do |type|
-              next unless type.is_a? Symbol
-              next SYMBOL_TO_USAGE_MAPPING[type] if SYMBOL_TO_USAGE_MAPPING.key?(type)
-
-              "<#{type}>"
-            end
-            types << "<subcommand>" if @named_args_type.any?(String)
-            types.join("|")
-          elsif SYMBOL_TO_USAGE_MAPPING.key? @named_args_type
-            SYMBOL_TO_USAGE_MAPPING[@named_args_type]
-          else
-            "<#{@named_args_type}>"
-          end
-
-          named_args = if @min_named_args.nil? && @max_named_args == 1
-            " [#{arg_type}]"
-          elsif @min_named_args.nil?
-            " [#{arg_type} ...]"
-          elsif @min_named_args == 1 && @max_named_args == 1
-            " #{arg_type}"
-          elsif @min_named_args == 1
-            " #{arg_type} [...]"
-          else
-            " #{arg_type} ..."
-          end
-        end
-
-        "#{command_names.join(", ")}#{options}#{named_args}"
-      end
-
-      sig { returns(String) }
       def generate_banner
-        @usage_banner ||= generate_usage_banner
+        @usage_banner ||= begin
+          command_names = ["`#{@command_name}`"]
+          aliases_to_skip = %w[instal uninstal]
+          command_names += Commands::HOMEBREW_INTERNAL_COMMAND_ALIASES.filter_map do |command_alias, command|
+            next if aliases_to_skip.include? command_alias
+
+            "`#{command_alias}`" if command == @command_name
+          end.sort
+
+          options = if @non_global_processed_options.empty?
+            ""
+          elsif @non_global_processed_options.count > 2
+            " [<options>]"
+          else
+            required_argument_types = [:required_flag, :comma_array]
+            @non_global_processed_options.map do |option, type|
+              next " [`#{option}=`]" if required_argument_types.include? type
+
+              " [`#{option}`]"
+            end.join
+          end
+
+          named_args = ""
+          if @named_args_type.present? && @named_args_type != :none
+            arg_type = if @named_args_type.is_a? Array
+              types = @named_args_type.filter_map do |type|
+                next unless type.is_a? Symbol
+                next SYMBOL_TO_USAGE_MAPPING[type] if SYMBOL_TO_USAGE_MAPPING.key?(type)
+
+                "<#{type}>"
+              end
+              types << "<subcommand>" if @named_args_type.any?(String)
+              types.join("|")
+            elsif SYMBOL_TO_USAGE_MAPPING.key? @named_args_type
+              SYMBOL_TO_USAGE_MAPPING[@named_args_type]
+            else
+              "<#{@named_args_type}>"
+            end
+
+            named_args = if @min_named_args.nil? && @max_named_args == 1
+              " [#{arg_type}]"
+            elsif @min_named_args.nil?
+              " [#{arg_type} ...]"
+            elsif @min_named_args == 1 && @max_named_args == 1
+              " #{arg_type}"
+            elsif @min_named_args == 1
+              " #{arg_type} [...]"
+            else
+              " #{arg_type} ..."
+            end
+          end
+
+          "#{command_names.join(", ")}#{options}#{named_args}"
+        end
+
+        description_parts = T.let([], T::Array[String])
+        description_parts << @description if @description.present?
+        @subcommands.each do |subcommand|
+          next if subcommand.hidden
+
+          usage_banner = subcommand.usage_banner
+          description_parts << usage_banner if usage_banner.present?
+        end
 
         @parser.banner = <<~BANNER
           #{@usage_banner}
 
-          #{usage_description_text}
+          #{description_parts.join("\n\n")}
 
         BANNER
       end
 
-      sig { params(names: String, value: T.untyped, from: Symbol).void }
-      def set_switch(*names, value:, from:)
+      sig { params(names: T::Array[String], value: T.untyped, from: Symbol).void }
+      def set_switch(names, value:, from:)
         names.each do |name|
           option_name = option_to_name(name)
           @switch_sources[option_name] = from
@@ -852,9 +879,9 @@ module Homebrew
         end
       end
 
-      sig { params(args: String).void }
-      def disable_switch(*args)
-        args.each do |name|
+      sig { params(names: T::Array[String]).void }
+      def disable_switch(names)
+        names.each do |name|
           result = if name.start_with?("--[no-]")
             nil
           else
@@ -888,24 +915,6 @@ module Homebrew
         @constraints << [primary, secondary, effective_subcommands(subcommands)]
       end
 
-      sig { params(args: T::Array[String]).void }
-      def check_constraints(args)
-        subcommand = subcommand_name(args)
-        @constraints.each do |primary, secondary, subcommands|
-          next if subcommands.present? && (subcommand.nil? || subcommands.exclude?(subcommand))
-
-          primary_passed = option_passed?(primary)
-          secondary_passed = option_passed?(secondary)
-
-          next if !secondary_passed || (primary_passed && secondary_passed)
-
-          primary = name_to_option(primary)
-          secondary = name_to_option(secondary)
-
-          raise OptionConstraintError.new(primary, secondary, missing: true)
-        end
-      end
-
       sig { void }
       def check_conflicts
         @conflicts.each do |mutually_exclusive_options_group|
@@ -922,26 +931,8 @@ module Homebrew
           select_cli_arg = violations.count - env_var_options.count == 1
           raise OptionConflictError, violations.map { name_to_option(it) } unless select_cli_arg
 
-          env_var_options.each { disable_switch(it) }
+          disable_switch(env_var_options)
         end
-      end
-
-      sig { void }
-      def check_invalid_constraints
-        @conflicts.each do |mutually_exclusive_options_group|
-          @constraints.each do |p, s, _subcommands|
-            next unless Set[p, s].subset?(Set[*mutually_exclusive_options_group])
-
-            raise InvalidConstraintError.new(p, s)
-          end
-        end
-      end
-
-      sig { params(args: T::Array[String]).void }
-      def check_constraint_violations(args)
-        check_invalid_constraints
-        check_conflicts
-        check_constraints(args)
       end
 
       sig { params(args: T::Array[String], type: ArgType, min: T.nilable(Integer), max: T.nilable(Integer)).void }
@@ -961,11 +952,6 @@ module Homebrew
         end
 
         raise exception if exception
-      end
-
-      sig { params(args: T::Array[String]).void }
-      def check_named_args(args)
-        check_named_args_count(args, @named_args_type, @min_named_args, @max_named_args)
       end
 
       sig { params(args: T::Array[String]).void }
@@ -1000,19 +986,6 @@ module Homebrew
           raise UsageError, "The `#{subcommand.name}` subcommand does not accept the `#{name_to_option(option)}` " \
                             "#{option_type_name}."
         end
-      end
-
-      sig { returns(String) }
-      def usage_description_text
-        parts = T.let([], T::Array[String])
-        parts << @description if @description.present?
-        @subcommands.each do |subcommand|
-          next if subcommand.hidden
-
-          usage_banner = subcommand.usage_banner
-          parts << usage_banner if usage_banner.present?
-        end
-        parts.join("\n\n")
       end
 
       sig { params(subcommand_name: T.nilable(String)).returns(String) }
@@ -1054,39 +1027,11 @@ module Homebrew
       end
 
       sig {
-        params(option_names: T::Array[String], type: Symbol,
+        params(names: T::Array[String], description: String, type: Symbol, hidden: T::Boolean,
                subcommands: T.nilable(T.any(String, T::Array[String]))).void
       }
-      def record_option_metadata(option_names, type:, subcommands:)
-        option_names.each do |name|
-          option_name = option_to_name(name)
-          @option_types[option_name] = type
-          # Global options are accepted everywhere, so a subcommand block
-          # re-declaring one (e.g. for a custom description) must not constrain it.
-          next if global_option?(name)
-
-          effective_subcommands = effective_subcommands(subcommands)
-          next if effective_subcommands.blank?
-
-          @option_subcommands[option_name] = (@option_subcommands[option_name] || []) |
-                                             effective_subcommands
-        end
-      end
-
-      sig { params(name: String).returns(T::Boolean) }
-      def global_option?(name)
-        option_name = option_to_name(name)
-        self.class.global_options.any? do |short, long, _desc|
-          option_to_name(short) == option_name || option_to_name(long) == option_name
-        end
-      end
-
-      sig {
-        params(args: String, type: Symbol, hidden: T::Boolean,
-               subcommands: T.nilable(T.any(String, T::Array[String]))).void
-      }
-      def process_option(*args, type:, hidden: false, subcommands: nil)
-        option, = @parser.make_switch(args)
+      def process_option(names, description, type:, hidden: false, subcommands: nil)
+        option, = @parser.make_switch([*names, description])
         @processed_options.reject! { |existing| existing.second == option.long.first } if option.long.first.present?
         if option.long.first.present?
           @processed_option_summaries.reject! do |existing,|
@@ -1116,12 +1061,26 @@ module Homebrew
           processed_option_summaries << [option, hidden]
         end
 
-        args.pop # last argument is the description
-        record_option_metadata(args, type:, subcommands:)
+        names.each do |name|
+          option_name = option_to_name(name)
+          @option_types[option_name] = type
+          # Global options are accepted everywhere, so a subcommand block
+          # re-declaring one (e.g. for a custom description) must not constrain it.
+          global_option = self.class.global_options.any? do |short, long, _desc|
+            option_to_name(short) == option_name || option_to_name(long) == option_name
+          end
+          next if global_option
+
+          effective_subcommands = effective_subcommands(subcommands)
+          next if effective_subcommands.blank?
+
+          @option_subcommands[option_name] = (@option_subcommands[option_name] || []) |
+                                             effective_subcommands
+        end
         if type == :switch
-          disable_switch(*args)
+          disable_switch(names)
         else
-          args.each do |name|
+          names.each do |name|
             set_args_method(option_to_name(name).to_sym, nil)
           end
         end
@@ -1180,16 +1139,16 @@ module Homebrew
               next if cached_api_formula
             end
 
-            Formulary.factory(arg, spec, flags: argv.select { |a| a.start_with?("--") })
+            flags = argv.select { |a| a.start_with?("--") }
+            if @formula_options_bottles && HOMEBREW_BOTTLES_EXTNAME_REGEX.match?(arg)
+              Formulary.from_bottle(arg, spec, flags:)
+            else
+              Formulary.factory(arg, spec, flags:)
+            end
           rescue FormulaUnavailableError, FormulaSpecificationError
             nil
           end
         end.uniq(&:name)
-      end
-
-      sig { params(argv: T::Array[String]).returns(T::Boolean) }
-      def only_casks?(argv)
-        argv.include?("--casks") || argv.include?("--cask")
       end
 
       sig { params(env: T.nilable(T.any(String, Symbol))).returns(T.untyped) }

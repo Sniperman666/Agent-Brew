@@ -36,12 +36,14 @@ require "utils/path"
 require "utils/attestation"
 
 # Installer for a formula.
-class FormulaInstaller
+# Installation phases share locks, rollback state and dependency bookkeeping.
+class FormulaInstaller # rubocop:disable Metrics/ClassLength
   include FormulaCellarChecks
   include Utils::Output::Mixin
   include Utils::Path
 
-  ETC_VAR_DIRS = T.let([HOMEBREW_PREFIX/"etc", HOMEBREW_PREFIX/"var"].freeze, T::Array[Pathname])
+  etc_var_dirs = [HOMEBREW_PREFIX/"etc", HOMEBREW_PREFIX/"var"]
+  ETC_VAR_DIRS = T.let(etc_var_dirs.freeze, T::Array[Pathname])
 
   sig { override.returns(Formula) }
   attr_reader :formula
@@ -61,11 +63,13 @@ class FormulaInstaller
   sig { params(ran_prelude: T::Boolean).void }
   attr_writer :ran_prelude
 
+  # Explicit typed keywords expose independent install flags and their defaults.
+  # rubocop:disable Metrics/ParameterLists
   sig {
     params(
       formula:                    Formula,
       download_queue:             Homebrew::DownloadQueue,
-      link_keg:                   T::Boolean,
+      link_keg:                   T.nilable(T::Boolean),
       installed_on_request:       T::Boolean,
       show_header:                T::Boolean,
       build_bottle:               T::Boolean,
@@ -94,7 +98,7 @@ class FormulaInstaller
   def initialize(
     formula,
     download_queue: Homebrew::DownloadQueue.default,
-    link_keg: false,
+    link_keg: nil,
     installed_on_request: false,
     show_header: false,
     build_bottle: false,
@@ -126,8 +130,9 @@ class FormulaInstaller
     @keep_tmp = keep_tmp
     @debug_symbols = debug_symbols
     @installed_on_request = installed_on_request
-    link_keg ||= !formula.keg_only? || auto_link_versioned_keg_only?
-    @link_keg = link_keg
+    # `nil` uses the default and `false` must not link, so don't collapse them with `||=`.
+    link_keg = !formula.keg_only? || auto_link_versioned_keg_only? if link_keg.nil?
+    @link_keg = T.let(link_keg, T::Boolean)
     @show_header = show_header
     @ignore_deps = ignore_deps
     @only_deps = only_deps
@@ -168,6 +173,7 @@ class FormulaInstaller
     @ran_prelude_fetch = T.let(false, T::Boolean)
     @ran_prelude = T.let(false, T::Boolean)
   end
+  # rubocop:enable Metrics/ParameterLists
 
   sig { returns(T::Boolean) }
   def debug? = @debug
@@ -317,20 +323,16 @@ class FormulaInstaller
   def prelude_fetch(metadata_only: false)
     unless @ran_prelude_fetch_metadata
       deprecate_disable_type = DeprecateDisable.type(formula)
-      if deprecate_disable_type.present?
+      case deprecate_disable_type
+      when :deprecated, :disabled
         message = "#{formula.full_name} has been #{DeprecateDisable.message(formula)}"
 
-        case deprecate_disable_type
-        when :deprecated
-          opoo message
-        when :disabled
-          if force?
-            opoo message
-          else
-            GitHub::Actions.puts_annotation_if_env_set!(:error, message)
-            raise CannotInstallFormulaError, message
-          end
+        if deprecate_disable_type == :disabled && !force?
+          GitHub::Actions.puts_annotation_if_env_set!(:error, message)
+          raise CannotInstallFormulaError, message
         end
+
+        opoo message
       end
 
       # Run the formula-self forbidden checks before any source or bottle
@@ -686,8 +688,9 @@ on_request: installed_on_request?, options:)
 
       raise if Homebrew::EnvConfig.developer?
 
-      $stderr.puts "Please report this issue to the #{formula.tap&.full_name} tap".squeeze(" ")
-      $stderr.puts " (not Homebrew/* repositories)!" unless formula.core_formula?
+      if (message = issue_reporting_message(formula.tap, formula:, build_options: build_options_for_reporting))
+        $stderr.puts message
+      end
       false
     else
       f.linked_keg.exist? && f.opt_prefix.exist?
@@ -785,12 +788,12 @@ on_request: installed_on_request?, options:)
 
   sig {
     params(
-      formula:               Formula,
-      keepable_dependencies: T.nilable(T::Array[String]),
-      kept_dependencies:     T::Hash[Formula, T::Array[String]],
+      formula:                 Formula,
+      unkeepable_dependencies: T::Array[String],
+      kept_dependencies:       T::Hash[Formula, T::Array[String]],
     ).returns(T::Array[Dependency])
   }
-  def expand_dependencies_for_formula_once(formula, keepable_dependencies, kept_dependencies)
+  def expand_dependencies_for_formula_once(formula, unkeepable_dependencies, kept_dependencies)
     # Cache for this expansion only. FormulaInstaller has a lot of inputs which can alter expansion.
     cache_key = "FormulaInstaller-#{formula.full_name}-#{Time.now.to_f}"
     formula_cache = T.let({}, T::Hash[Dependency, Formula])
@@ -828,7 +831,7 @@ on_request: installed_on_request?, options:)
       next if build_bottle? || (!dep.build? && install_bottle_for?(dependent, build))
 
       dep_formula = dep.to_formula
-      next if keepable_dependencies&.exclude?(dep_formula.full_name)
+      next if unkeepable_dependencies.include?(dep_formula.full_name)
 
       if dep.build? && dep.no_linkage?
         next if !dep_formula.opt_prefix.exist? || dep.missing_options.present?
@@ -851,22 +854,38 @@ on_request: installed_on_request?, options:)
 
   sig { params(formula: Formula).returns(T::Array[Dependency]) }
   def expand_dependencies_for_formula(formula)
+    unkeepable_dependencies = []
     kept_dependencies = T.let({}, T::Hash[Formula, T::Array[String]])
-    deps = expand_dependencies_for_formula_once(formula, nil, kept_dependencies)
+    deps = expand_dependencies_for_formula_once(formula, unkeepable_dependencies, kept_dependencies)
+    return deps if kept_dependencies.empty?
 
-    # Each pass keeps fewer dependencies than the last, so at worst this ends with none kept.
-    kept_dependencies.size.times do
+    reachable_dependencies = formula.recursive_dependencies do |dependent, dep|
+      Dependable::PRUNE if dep.prune_from_option?(effective_build_options_for(T.cast(dependent, Formula)))
+    end
+
+    # Each pass rules out at least one more dependency, so at worst this ends with none kept.
+    reachable_dependencies.size.times do
       incompatible_upgrades = deps.filter_map do |dep|
         dep_formula = dep.to_formula
-        dep_formula.full_name unless dep.installed?(minimum_compatibility_version: dep_formula.compatibility_version)
-      end << formula.full_name
-      keepable_dependencies = kept_dependencies.filter_map do |kept, runtime_dependency_names|
-        kept.full_name unless runtime_dependency_names.intersect?(incompatible_upgrades)
-      end
-      return deps if keepable_dependencies.size == kept_dependencies.size
+        next if dep.installed?(minimum_compatibility_version: dep_formula.compatibility_version)
 
+        # Poured kegs never record a `compatibility_version`, so an empty receipt isn't
+        # a known incompatibility. An `:all` bottle has no compiled code to link against
+        # and a keg without headers has nothing to compile against.
+        next if dep_formula.bottle_tag?(:all) &&
+                !dep_formula.any_installed_keg&.join("include")&.exist? &&
+                Tab.for_formula(dep_formula).source.dig("versions", "compatibility_version").nil?
+
+        dep_formula.full_name
+      end << formula.full_name
+      newly_unkeepable_dependencies = kept_dependencies.filter_map do |kept, runtime_dependency_names|
+        kept.full_name if runtime_dependency_names.intersect?(incompatible_upgrades)
+      end
+      return deps if newly_unkeepable_dependencies.empty?
+
+      unkeepable_dependencies.concat(newly_unkeepable_dependencies)
       kept_dependencies = {}
-      deps = expand_dependencies_for_formula_once(formula, keepable_dependencies, kept_dependencies)
+      deps = expand_dependencies_for_formula_once(formula, unkeepable_dependencies, kept_dependencies)
     end
     deps
   end
@@ -949,11 +968,8 @@ on_request: installed_on_request?, options:)
     if dep_formula.linked_keg.directory?
       linked_keg = Keg.new(resolved_path(dep_formula.linked_keg))
       tab = linked_keg.tab
-      keg_had_linked_keg = true
       keg_was_linked = linked_keg.linked?
       linked_keg.unlink
-    else
-      keg_had_linked_keg = false
     end
 
     if dep_formula.latest_version_installed?
@@ -982,7 +998,7 @@ on_request: installed_on_request?, options:)
     fi = FormulaInstaller.new(
       dep_formula,
       options:,
-      link_keg:                   keg_had_linked_keg && keg_was_linked,
+      link_keg:                   keg_was_linked || nil,
       installed_on_request:,
       force_bottle:               false,
       include_test_formulae:      @include_test_formulae,
@@ -1157,7 +1173,11 @@ on_request: installed_on_request?, options:)
 
   sig { returns(T.nilable(Float)) }
   def build_time
-    @build_time ||= T.let(Time.now - @start_time, T.nilable(Float)) if @start_time && !interactive?
+    return if !@start_time || interactive?
+    return @build_time if @build_time
+
+    elapsed = Time.now - @start_time
+    @build_time = T.let(elapsed, T.nilable(Float))
   end
 
   sig { returns(T::Array[String]) }
@@ -1196,6 +1216,14 @@ on_request: installed_on_request?, options:)
   sig { returns(T::Array[String]) }
   def build_argv = sanitized_argv_options + options.as_flags
 
+  sig { returns(T::Array[String]) }
+  def build_options_for_reporting
+    flags = build_argv
+    # gist-logs may run with a different developer setting from the build.
+    flags << "HOMEBREW_DEVELOPER=1" if build_bottle? && Homebrew::EnvConfig.developer?
+    build_from_source? ? flags | ["--build-from-source"] : flags
+  end
+
   sig { void }
   def build
     retain_tmp = keep_tmp? || debug_symbols? || interactive?
@@ -1208,6 +1236,10 @@ on_request: installed_on_request?, options:)
     # would point at a JSON file (e.g. formula.jws.json) which build.rb cannot
     # load. See: https://github.com/orgs/Homebrew/discussions/6455
     @formula = Homebrew::API::Formula.source_download_formula(formula) if formula.loaded_from_api?
+
+    logged_options = build_options_for_reporting
+    formula.logs.mkpath
+    formula.build_options_log.write([formula.full_name, *logged_options].join(" "))
 
     staging_path = (create_staging_path if formula.fetch_defined?)
     run_fetch(staging_path:) if staging_path
@@ -1252,6 +1284,7 @@ on_request: installed_on_request?, options:)
     if e.is_a? BuildError
       e.formula = formula
       e.options = display_options(formula)
+      e.build_flags = logged_options if logged_options
     end
 
     Utils::Interrupts.ignore do
@@ -1517,8 +1550,11 @@ on_request: installed_on_request?, options:)
 
   sig { void }
   def post_install
+    source = post_install_formula_path
+    source_args = [source]
+    source_args << "--formula-name" if source.is_a?(String)
     Sandbox.with_preserved_brew_file do
-      Sandbox.run_or_fork("nice", *Sandbox.ruby_command("postinstall.rb", post_install_formula_path),
+      Sandbox.run_or_fork("nice", *Sandbox.ruby_command("postinstall.rb", *source_args),
                           step: "running post-install", debug: debug?) do |sandbox|
         formula.logs.mkpath
         sandbox.record_log(formula.logs/"postinstall.sandbox.log")
@@ -1531,6 +1567,11 @@ on_request: installed_on_request?, options:)
         Keg.keg_link_directories.each do |dir|
           sandbox.allow_write_path "#{HOMEBREW_PREFIX}/#{dir}"
         end
+        # Created ahead of the sandbox so the Linux backend does not record it
+        # as its own and remove it when it is still empty at cleanup.
+        libexec = HOMEBREW_PREFIX/"libexec"
+        libexec.mkpath if HOMEBREW_PREFIX.writable?
+        sandbox.allow_write_path libexec if libexec.directory?
         sandbox.protect_homebrew_state
       end
     end
@@ -1558,6 +1599,8 @@ on_request: installed_on_request?, options:)
 
     return if deps.empty?
 
+    # Covers the fetch paths that bypass `Install.fetch_formulae`'s bulk listing.
+    Homebrew::Attestation.prefetch(deps.map(&:to_formula))
     deps.each { fetch_dependency(it) }
   end
 

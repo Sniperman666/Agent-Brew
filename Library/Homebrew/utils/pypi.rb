@@ -22,6 +22,10 @@ module PyPI
   class Package
     include Utils::Output::Mixin
 
+    # The Python formula used to resolve package metadata.
+    sig { params(python_name: String).void }
+    attr_writer :python_name
+
     sig { params(package_string: String, is_url: T::Boolean, python_name: String, resource: T.nilable(Resource)).void }
     def initialize(package_string, is_url: false, python_name: "python", resource: nil)
       @pypi_info = T.let(nil, T.nilable(T::Array[String]))
@@ -251,69 +255,38 @@ module PyPI
                                     print_only: false, quiet: false, verbose: false,
                                     ignore_errors: false, ignore_non_pypi_packages: false,
                                     ignore_main_package_cooldown: false)
-    if [package_name, extra_packages, exclude_packages, dependencies].all?(&:blank?)
-      list_entry = formula.pypi_packages_info
-
-      package_name = list_entry.package_name
-      extra_packages = list_entry.extra_packages
-      exclude_packages = list_entry.exclude_packages
-      dependencies = list_entry.dependencies
+    formula_name = formula.name
+    formula_path = formula.path
+    resources = formula.resources
+    pypi_packages_info = formula.pypi_packages_info
+    if pypi_packages_info && [package_name, extra_packages, exclude_packages, dependencies].all?(&:blank?)
+      package_name = pypi_packages_info.package_name
+      extra_packages = pypi_packages_info.extra_packages
+      exclude_packages = pypi_packages_info.exclude_packages
+      dependencies = pypi_packages_info.dependencies
     end
 
     missing_dependencies = Array(dependencies).reject do |dependency|
       Formula[dependency].any_version_installed?
     rescue FormulaUnavailableError
-      odie "Formula \"#{dependency}\" not found but it is a dependency to update \"#{formula.name}\" resources."
+      odie "Formula \"#{dependency}\" not found but it is a dependency to update \"#{formula_name}\" resources."
     end
     if missing_dependencies.present?
-      missing_msg = "formulae required to update \"#{formula.name}\" resources: #{missing_dependencies.join(", ")}"
+      missing_msg = "formulae required to update \"#{formula_name}\" resources: #{missing_dependencies.join(", ")}"
       odie "Missing #{missing_msg}" unless install_dependencies
       ohai "Installing #{missing_msg}"
       require "formula"
       missing_dependencies.each { |dep| Formula[dep].ensure_installed! }
     end
 
-    python_deps = formula.deps
-                         .select { |d| d.name.match?(/^python(@.+)?$/) }
-                         .map(&:to_formula)
-                         .sort_by(&:version)
-                         .reverse
-    python_name = if python_deps.empty?
-      "python"
-    else
-      (python_deps.find(&:any_version_installed?) || python_deps.first).name
-    end
-
-    stable = formula.stable
-    stable_url = stable&.url
-    main_package = if package_name.present?
-      package_string = package_name
-      package_string += "==#{formula.version}" if version.blank? && formula.version.present?
-      package = Package.new(package_string, python_name:)
-      if stable && stable_url && package_string != package_name &&
-         !stable_url.start_with?(PYTHONHOSTED_URL_PREFIX) && !stable.downloader.is_a?(VCSDownloadStrategy) &&
-         package.pypi_info(ignore_errors: true).nil?
-        Package.new("#{package_name} @ #{stable_url}", is_url: true, python_name:)
-      else
-        package
-      end
-    elsif package_name == ""
-      nil
-    else
-      if stable.nil? || stable_url.nil?
-        odie "#{formula.full_name} has no stable URL to determine the main Python package from."
-      end
-
-      Package.new(stable_url, is_url: true, python_name:,
-                  resource: (stable.resource if stable.downloader.is_a?(VCSDownloadStrategy)))
-    end
+    main_package = self.main_package(formula, package_name:, version:)
 
     if main_package.nil?
       odie "The main package was skipped but no PyPI `extra_packages` were provided." if extra_packages.blank?
     elsif version.present?
       if main_package.valid_pypi_package?
         main_package.version = version
-      else
+      elsif pypi_packages_info.nil? || formula.version.to_s != version
         return false if ignore_non_pypi_packages
 
         odie "The main package is not a PyPI package, meaning that version-only updates cannot be \
@@ -321,8 +294,16 @@ module PyPI
       end
     end
 
-    extra_packages = (extra_packages || []).map { |p| Package.new p }
-    exclude_packages = (exclude_packages || []).map { |p| Package.new p }
+    python_deps = formula.deps
+                         .select { |d| d.name.match?(/^python(@.+)?$/) }
+                         .map(&:to_formula)
+                         .sort_by(&:version)
+                         .reverse
+    python_name = (python_deps.find(&:any_version_installed?) || python_deps.first)&.name || "python"
+    main_package.python_name = python_name if main_package
+
+    extra_packages = Array(extra_packages).map { |p| Package.new p }
+    exclude_packages = Array(exclude_packages).map { |p| Package.new p }
     exclude_packages += %w[argparse pip wsgiref].map { |p| Package.new p }
     if (newest_python = python_deps.first) && newest_python.version < Version.new("3.12")
       exclude_packages.append(Package.new("setuptools"))
@@ -330,41 +311,16 @@ module PyPI
     # remove packages from the exclude list if we've explicitly requested them as an extra package
     exclude_packages.delete_if { |package| extra_packages.include?(package) }
 
-    input_packages = Array(main_package)
-    extra_packages.each do |extra_package|
-      if !extra_package.valid_pypi_package? && !ignore_non_pypi_packages
-        odie "\"#{extra_package}\" is not available on PyPI."
-      end
+    input_packages = self.input_packages(main_package, extra_packages, ignore_non_pypi_packages:)
 
-      input_packages.each do |existing_package|
-        if existing_package.same_package?(extra_package) && existing_package.version != extra_package.version
-          odie "Conflicting versions specified for the `#{extra_package.name}` package: " \
-               "#{existing_package.version}, #{extra_package.version}"
-        end
-      end
+    test_resources, non_test_resources = resources.reject(&:livecheck_defined?).partition(&:test?)
+    non_pypi_resource_names = non_test_resources.reject do |resource|
+      resource.url.start_with?(PYTHONHOSTED_URL_PREFIX)
+    end.to_set(&:name)
+    test_resources = test_resources.to_set(&:name)
 
-      input_packages << extra_package unless input_packages.include? extra_package
-    end
-
-    non_pypi_resource_names = formula.resources.filter_map do |resource|
-      next if resource.url.start_with?(PYTHONHOSTED_URL_PREFIX)
-      next if resource.livecheck_defined?
-
-      resource.name
-    end.to_set
-
-    test_resources = formula.resources.filter_map do |resource|
-      next unless resource.test?
-      next if resource.livecheck_defined?
-
-      resource.name
-    end.to_set
-
-    non_pypi_resource_names -= test_resources
-
-    existing_resources_by_name = formula.resources.to_h { |resource| [resource.name, resource] }
-    formula_contents = formula.path.read
-    existing_resource_blocks = resource_blocks_from_formula(formula_contents)
+    existing_resources_by_name = resources.to_h { |resource| [resource.name, resource] }
+    existing_resource_blocks = resource_blocks_from_formula(formula_path.read)
 
     require "formula"
     Formula[python_name].ensure_installed!
@@ -374,11 +330,9 @@ module PyPI
     ohai "Retrieving PyPI dependencies for \"#{input_packages.join(" ")}\"..." if show_info
 
     print_stderr = verbose && show_info
-    print_stderr ||= false
 
-    ignore_cooldown_package = main_package if ignore_main_package_cooldown
     found_packages = pip_report(input_packages, python_name:, print_stderr:,
-                                ignore_cooldown_package:)
+                                ignore_cooldown_package: ignore_main_package_cooldown ? main_package : nil)
     # Resolve the dependency tree of excluded packages to prune the above
     exclude_packages.delete_if { |package| found_packages.exclude? package }
     if exclude_packages.present?
@@ -387,9 +341,7 @@ module PyPI
     end
     # Keep extra_packages even if they are dependencies of exclude_packages
     exclude_packages.delete_if { |package| extra_packages.include? package }
-    if (main_package_name = main_package&.name)
-      exclude_packages += [Package.new(main_package_name)]
-    end
+    main_package&.name&.then { |name| exclude_packages << Package.new(name) }
 
     new_resource_blocks = ""
     package_errors = ""
@@ -409,7 +361,7 @@ module PyPI
           if ignore_errors
             package_error = "unknown failure"
           else
-            odie "Unable to resolve some dependencies. Please update the resources for \"#{formula.name}\" manually."
+            odie "Unable to resolve some dependencies. Please update the resources for \"#{formula_name}\" manually."
           end
         elsif url.blank? || checksum.blank?
           if ignore_errors
@@ -417,7 +369,7 @@ module PyPI
           else
             odie <<~EOS
               Unable to find the URL and/or sha256 for the "#{name}" resource.
-              Please update the resources for "#{formula.name}" manually.
+              Please update the resources for "#{formula_name}" manually.
             EOS
           end
         else
@@ -457,8 +409,7 @@ module PyPI
       EOS
     end
 
-    package_errors += "\n" if package_errors.present?
-    resource_section = "#{package_errors}#{new_resource_blocks}"
+    resource_section = [package_errors.presence, new_resource_blocks].compact.join("\n")
 
     odie "Excluded superfluous packages: #{exclude_packages.join(", ")}" if exclude_packages.any?
 
@@ -468,26 +419,80 @@ module PyPI
     end
 
     odie <<~EOS unless non_pypi_resource_names.empty?
-      "#{formula.name}" contains non-PyPI resources: #{non_pypi_resource_names.sort.join(", ")}
+      "#{formula_name}" contains non-PyPI resources: #{non_pypi_resource_names.sort.join(", ")}
       Please update the resources manually.
     EOS
 
     ohai "Updating resource blocks" unless quiet
-    formula_ast = Utils::AST::FormulaAST.new(formula.path.read)
+    formula_ast = Utils::AST::FormulaAST.new(formula_path.read)
     if formula_ast.replace_resource_stanzas(
       resource_section,
-      replace_existing:   formula.resources.any? { |resource| !resource.name.start_with?("homebrew-") },
+      replace_existing:   resources.any? { |resource| !resource.name.start_with?("homebrew-") },
       preserve_livecheck: true,
     ) == :multiple_groups
-      odie "Unable to update resource blocks for \"#{formula.name}\" automatically. Please update them manually."
+      odie "Unable to update resource blocks for \"#{formula_name}\" automatically. Please update them manually."
     end
-    formula.path.atomic_write(formula_ast.process)
+    formula_path.atomic_write(formula_ast.process)
 
-    if package_errors.present?
-      ofail "Unable to resolve some dependencies. Please check #{formula.path} for RESOURCE-ERROR comments."
-    end
+    ofail "Unable to resolve some dependencies. Please check #{formula_path} for RESOURCE-ERROR comments." if
+      package_errors.present?
 
     true
+  end
+
+  # Combine resolver inputs while rejecting ambiguous versions before invoking pip.
+  sig {
+    params(main_package: T.nilable(Package), extra_packages: T::Array[Package], ignore_non_pypi_packages: T::Boolean)
+      .returns(T::Array[Package])
+  }
+  def self.input_packages(main_package, extra_packages, ignore_non_pypi_packages:)
+    input_packages = Array(main_package)
+    extra_packages.each do |extra_package|
+      if !extra_package.valid_pypi_package? && !ignore_non_pypi_packages
+        odie "\"#{extra_package}\" is not available on PyPI."
+      end
+
+      input_packages.each do |existing_package|
+        if existing_package.same_package?(extra_package) && existing_package.version != extra_package.version
+          odie "Conflicting versions specified for the `#{extra_package.name}` package: " \
+               "#{existing_package.version}, #{extra_package.version}"
+        end
+      end
+
+      input_packages << extra_package unless input_packages.include? extra_package
+    end
+
+    input_packages
+  end
+
+  sig {
+    params(formula: Formula, package_name: T.nilable(String), version: T.nilable(String), python_name: String)
+      .returns(T.nilable(Package))
+  }
+  def self.main_package(formula, package_name: nil, version: nil, python_name: "python")
+    stable = formula.stable
+    stable_url = stable&.url
+    if package_name.present?
+      package_string = package_name
+      package_string += "==#{formula.version}" if version.blank? && formula.version.present?
+      package = Package.new(package_string, python_name:)
+      if stable && stable_url && package_string != package_name &&
+         !stable_url.start_with?(PYTHONHOSTED_URL_PREFIX) && !stable.downloader.is_a?(VCSDownloadStrategy) &&
+         package.pypi_info(ignore_errors: true).nil?
+        Package.new("#{package_name} @ #{stable_url}", is_url: true, python_name:)
+      else
+        package
+      end
+    elsif package_name == ""
+      nil
+    else
+      if stable.nil? || stable_url.nil?
+        odie "#{formula.full_name} has no stable URL to determine the main Python package from."
+      end
+
+      Package.new(stable_url, is_url: true, python_name:,
+                  resource: (stable.resource if stable.downloader.is_a?(VCSDownloadStrategy)))
+    end
   end
 
   sig { params(contents: String).returns(T::Hash[String, String]) }

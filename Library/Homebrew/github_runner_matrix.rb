@@ -34,6 +34,8 @@ class GitHubRunnerMatrix
     ).void
   }
   def initialize(testing_formulae, deleted_formulae, all_supported:, dependent_matrix:, dependent_shards: nil)
+    @ephemeral_suffix = T.let(nil, T.nilable(String))
+
     if all_supported && (testing_formulae.present? || deleted_formulae.present? || dependent_matrix)
       raise ArgumentError, "all_supported is mutually exclusive to other arguments"
     end
@@ -42,26 +44,26 @@ class GitHubRunnerMatrix
     @deleted_formulae = deleted_formulae
     @all_supported = all_supported
     @dependent_matrix = dependent_matrix
-    @dependent_shards = T.let(dependent_shards || 1, Integer)
+    dependent_shards ||= 1
+    @dependent_shards = T.let(dependent_shards, Integer)
     @compatible_testing_formulae = T.let({}, T::Hash[GitHubRunner, T::Array[TestRunnerFormula]])
     @formulae_with_untested_dependents = T.let({}, T::Hash[GitHubRunner, T::Array[TestRunnerFormula]])
 
     # gracefully handle non-GitHub Actions environments
-    @github_run_id = T.let(
-      if ENV.key?("GITHUB_ACTIONS")
-        ENV.fetch("GITHUB_RUN_ID")
-      else
-        ENV.fetch("GITHUB_RUN_ID", "")
-      end, String
-    )
-    @linux_self_hosted = T.let(ENV.fetch("HOMEBREW_LINUX_SELF_HOSTED", "false") == "true", T::Boolean)
-    @runner_timeout = T.let(
-      if ENV.fetch("HOMEBREW_MACOS_LONG_TIMEOUT", "false") == "true"
-        GITHUB_ACTIONS_LONG_TIMEOUT
-      else
-        GITHUB_ACTIONS_SHORT_TIMEOUT
-      end, Integer
-    )
+    github_run_id = if ENV.key?("GITHUB_ACTIONS")
+      ENV.fetch("GITHUB_RUN_ID")
+    else
+      ENV.fetch("GITHUB_RUN_ID", "")
+    end
+    @github_run_id = T.let(github_run_id, String)
+    linux_self_hosted = ENV.fetch("HOMEBREW_LINUX_SELF_HOSTED", "false") == "true"
+    @linux_self_hosted = T.let(linux_self_hosted, T::Boolean)
+    runner_timeout = if ENV.fetch("HOMEBREW_MACOS_LONG_TIMEOUT", "false") == "true"
+      GITHUB_ACTIONS_LONG_TIMEOUT
+    else
+      GITHUB_ACTIONS_SHORT_TIMEOUT
+    end
+    @runner_timeout = T.let(runner_timeout, Integer)
 
     @runners = T.let([], T::Array[GitHubRunner])
     generate_runners!
@@ -93,7 +95,29 @@ class GitHubRunnerMatrix
 
     if !@all_supported || @linux_self_hosted
       VALID_ARCHES.each do |arch|
-        @runners << create_runner(:linux, arch, linux_runner_spec(arch, self_hosted: @linux_self_hosted))
+        linux_runner = case arch
+        when :arm64 then @linux_self_hosted ? "linux-arm64#{ephemeral_suffix}" : OS::LINUX_CI_ARM_RUNNER
+        when :x86_64 then @linux_self_hosted ? "linux-x86_64#{ephemeral_suffix}" : "ubuntu-latest"
+        else raise "Unknown Linux architecture: #{arch}"
+        end
+
+        unless @linux_self_hosted
+          container = {
+            image:   "ghcr.io/homebrew/brew:main",
+            options: "--init --user linuxbrew",
+          }
+          workdir = "/github/home"
+        end
+
+        spec = LinuxRunnerSpec.new(
+          name:      "Linux #{arch}",
+          runner:    linux_runner,
+          container:,
+          workdir:,
+          timeout:   GITHUB_ACTIONS_LONG_TIMEOUT,
+          cleanup:   false,
+        )
+        @runners << create_runner(:linux, arch, spec)
       end
     end
 
@@ -164,32 +188,6 @@ class GitHubRunnerMatrix
   GITHUB_ACTIONS_SHORT_TIMEOUT = 60
   private_constant :GITHUB_ACTIONS_LONG_TIMEOUT, :GITHUB_ACTIONS_SHORT_TIMEOUT
 
-  sig { params(arch: Symbol, self_hosted: T::Boolean).returns(LinuxRunnerSpec) }
-  def linux_runner_spec(arch, self_hosted:)
-    linux_runner = case arch
-    when :arm64 then self_hosted ? "linux-arm64#{ephemeral_suffix}" : OS::LINUX_CI_ARM_RUNNER
-    when :x86_64 then self_hosted ? "linux-x86_64#{ephemeral_suffix}" : "ubuntu-latest"
-    else raise "Unknown Linux architecture: #{arch}"
-    end
-
-    unless self_hosted
-      container = {
-        image:   "ghcr.io/homebrew/brew:main",
-        options: "--init --user linuxbrew",
-      }
-      workdir = "/github/home"
-    end
-
-    LinuxRunnerSpec.new(
-      name:      "Linux #{arch}",
-      runner:    linux_runner,
-      container:,
-      workdir:,
-      timeout:   GITHUB_ACTIONS_LONG_TIMEOUT,
-      cleanup:   false,
-    )
-  end
-
   VALID_PLATFORMS = [:macos, :linux].freeze
   VALID_ARCHES = [:arm64, :x86_64].freeze
   private_constant :VALID_PLATFORMS, :VALID_ARCHES
@@ -207,7 +205,26 @@ class GitHubRunnerMatrix
     raise "Unexpected arch: #{arch}" if VALID_ARCHES.exclude?(arch)
 
     runner = GitHubRunner.new(platform:, arch:, spec:, macos_version:)
-    runner.spec.testing_formulae += testable_formulae(runner)
+    formulae = if @dependent_matrix
+      @formulae_with_untested_dependents[runner] ||= compatible_testing_formulae(runner).select do |formula|
+        compatible_dependents = formula.dependents(platform:, arch:, macos_version: macos_version&.to_sym)
+                                       .select do |dependent_f|
+          Homebrew::SimulateSystem.with(os: platform, arch: Homebrew::SimulateSystem.arch_symbols.fetch(arch)) do
+            simulated_dependent_f = dependent_f
+            simulated_dependent_f.compatible?(platform:, arch:, macos_version:) &&
+              !simulated_dependent_f.formula.disabled? &&
+              !simulated_dependent_f.formula.deprecated?
+          end
+        end
+
+        # These arrays will generally have been generated by different Formulary caches,
+        # so we can only compare them by name and not directly.
+        (compatible_dependents.map(&:name) - @testing_formulae.map(&:name)).present?
+      end
+    else
+      compatible_testing_formulae(runner)
+    end
+    runner.spec.testing_formulae += formulae.map(&:name)
     runner.active = active_runner?(runner)
     runner.freeze
   end
@@ -222,55 +239,56 @@ class GitHubRunnerMatrix
 
   sig { returns(T::Array[TestRunnerFormula]) }
   def transition_formulae
-    @transition_formulae ||= T.let(begin
-      transition = BottleTransition.new
-      covered = @testing_formulae.select { |formula| transition.required?(formula.formula) }
-      needed_names = []
-      testing_names = @testing_formulae.map(&:name)
+    return @transition_formulae if @transition_formulae
 
-      Homebrew::SimulateSystem.with(os: BottleTransition::MACOS, arch: :arm) do
-        covered.each do |formula|
-          dependencies = Formulary.factory(formula.name).recursive_dependencies do |dependent, dependency|
-            next Dependable::PRUNE if dependency.optional?
+    transition = BottleTransition.new
+    covered = @testing_formulae.select { |formula| transition.required?(formula.formula) }
+    needed_names = []
+    testing_names = @testing_formulae.map(&:name)
 
-            if dependency.test? && !dependency.build? && testing_names.exclude?(dependency.name) &&
-               transition_test_dependency_bottled?(dependency.to_formula)
-              next Dependable::PRUNE
-            end
-            if dependency.is_a?(UsesFromMacOSDependency) && dependency.use_macos_install?
-              next Dependable::PRUNE
-            end
-            next unless dependent.is_a?(Formula)
-            next unless dependency.build?
-            next if testing_names.include?(dependent.name)
+    Homebrew::SimulateSystem.with(os: BottleTransition::MACOS, arch: :arm) do
+      covered.each do |formula|
+        dependencies = Formulary.factory(formula.name).recursive_dependencies do |dependent, dependency|
+          next Dependable::PRUNE if dependency.optional?
 
-            Dependable::PRUNE unless dependent.bottle_specification.tag?(Utils::Bottles.tag(:all))
+          if dependency.test? && !dependency.build? && testing_names.exclude?(dependency.name) &&
+             transition_test_dependency_bottled?(dependency.to_formula)
+            next Dependable::PRUNE
           end
-          missing = dependencies.reject do |dependency|
-            dependency_formula = dependency.to_formula
-            if testing_names.include?(dependency.name)
-              candidate = TestRunnerFormula.new(dependency_formula)
-              candidate.compatible?(platform: :macos, arch: :arm64,
-                                    macos_version: BottleTransition.tag.to_macos_version)
-            else
-              dependency_formula.bottle_specification.tag?(BottleTransition.tag, no_older_versions: true)
-            end
+          if dependency.is_a?(UsesFromMacOSDependency) && dependency.use_macos_install?
+            next Dependable::PRUNE
           end
-          if missing.present?
-            opoo <<~EOS
-              Skipping #{formula.name}'s #{BottleTransition.tag} build: unavailable dependencies: #{missing.map(&:name).join(", ")}.
-              Resolve these dependencies and retry CI before publishing.
-            EOS
-            next
-          end
+          next unless dependent.is_a?(Formula)
+          next unless dependency.build?
+          next if testing_names.include?(dependent.name)
 
-          needed_names << formula.name
-          needed_names.concat(dependencies.map(&:name) & testing_names)
+          Dependable::PRUNE unless dependent.bottle_specification.tag?(Utils::Bottles.tag(:all))
         end
-      end
+        missing = dependencies.reject do |dependency|
+          dependency_formula = dependency.to_formula
+          if testing_names.include?(dependency.name)
+            candidate = TestRunnerFormula.new(dependency_formula)
+            candidate.compatible?(platform: :macos, arch: :arm64,
+                                  macos_version: BottleTransition.tag.to_macos_version)
+          else
+            dependency_formula.bottle_specification.tag?(BottleTransition.tag, no_older_versions: true)
+          end
+        end
+        if missing.present?
+          opoo <<~EOS
+            Skipping #{formula.name}'s #{BottleTransition.tag} build: unavailable dependencies: #{missing.map(&:name).join(", ")}.
+            Resolve these dependencies and retry CI before publishing.
+          EOS
+          next
+        end
 
-      @testing_formulae.select { |formula| needed_names.include?(formula.name) }
-    end, T.nilable(T::Array[TestRunnerFormula]))
+        needed_names << formula.name
+        needed_names.concat(dependencies.map(&:name) & testing_names)
+      end
+    end
+    transition_formulae = @testing_formulae.select { |formula| needed_names.include?(formula.name) }
+    @transition_formulae = T.let(transition_formulae, T.nilable(T::Array[TestRunnerFormula]))
+    transition_formulae
   end
 
   sig { params(formula: Formula).returns(T::Boolean) }
@@ -289,12 +307,12 @@ class GitHubRunnerMatrix
 
   sig { returns(String) }
   def ephemeral_suffix
-    @ephemeral_suffix ||= T.let(begin
+    @ephemeral_suffix ||= begin
       suffix = "-#{@github_run_id}"
       suffix << "-deps" if @dependent_matrix
       suffix << "-long" if @runner_timeout == GITHUB_ACTIONS_LONG_TIMEOUT
       suffix.freeze
-    end, T.nilable(String))
+    end
   end
 
   NEWEST_GITHUB_ACTIONS_ARM_MACOS_RUNNER = :golden_gate
@@ -302,17 +320,6 @@ class GitHubRunnerMatrix
   GITHUB_ACTIONS_RUNNER_TIMEOUT = 360
   private_constant :NEWEST_GITHUB_ACTIONS_ARM_MACOS_RUNNER, :OLDEST_GITHUB_ACTIONS_ARM_MACOS_RUNNER,
                    :GITHUB_ACTIONS_RUNNER_TIMEOUT
-
-  sig { params(runner: GitHubRunner).returns(T::Array[String]) }
-  def testable_formulae(runner)
-    formulae = if @dependent_matrix
-      formulae_with_untested_dependents(runner)
-    else
-      compatible_testing_formulae(runner)
-    end
-
-    formulae.map(&:name)
-  end
 
   sig { params(runner: GitHubRunner).returns(T::Boolean) }
   def active_runner?(runner)
@@ -332,31 +339,6 @@ class GitHubRunnerMatrix
       testing_formulae = transition_runner ? transition_formulae : @testing_formulae
 
       testing_formulae.select { |formula| formula.compatible_with_tag?(tag) }
-    end
-  end
-
-  sig { params(runner: GitHubRunner).returns(T::Array[TestRunnerFormula]) }
-  def formulae_with_untested_dependents(runner)
-    @formulae_with_untested_dependents[runner] ||= begin
-      platform = runner.platform
-      arch = runner.arch
-      macos_version = runner.macos_version
-
-      compatible_testing_formulae(runner).select do |formula|
-        compatible_dependents = formula.dependents(platform:, arch:, macos_version: macos_version&.to_sym)
-                                       .select do |dependent_f|
-          Homebrew::SimulateSystem.with(os: platform, arch: Homebrew::SimulateSystem.arch_symbols.fetch(arch)) do
-            simulated_dependent_f = dependent_f
-            simulated_dependent_f.compatible?(platform:, arch:, macos_version:) &&
-              !simulated_dependent_f.formula.disabled? &&
-              !simulated_dependent_f.formula.deprecated?
-          end
-        end
-
-        # These arrays will generally have been generated by different Formulary caches,
-        # so we can only compare them by name and not directly.
-        (compatible_dependents.map(&:name) - @testing_formulae.map(&:name)).present?
-      end
     end
   end
 end

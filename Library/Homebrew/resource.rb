@@ -4,7 +4,7 @@
 require "downloadable"
 require "formula_creator"
 require "mktemp"
-require "livecheck"
+require "livecheck/dsl"
 require "on_system"
 require "utils/output"
 
@@ -14,6 +14,7 @@ require "utils/output"
 class Resource
   include Downloadable
   include FileUtils
+  include Livecheck::DSL
   include OnSystem::MacOSAndLinux
   include Utils::Output::Mixin
 
@@ -55,7 +56,6 @@ class Resource
     @patches = T.let([], T::Array[T.any(EmbeddedPatch, ExternalPatch)])
     @owner = T.let(nil, T.nilable(Owner))
     @livecheck = T.let(Livecheck.new(self), Livecheck)
-    @livecheck_defined = T.let(false, T::Boolean)
     @insecure = T.let(false, T::Boolean)
     instance_eval(&block) if block
   end
@@ -128,7 +128,10 @@ class Resource
 
   sig { void }
   def prepare_patches
-    patches.grep(DATAPatch) { |p| p.path = T.cast(T.cast(owner, SoftwareSpec).owner, ::Formula).path }
+    patches.grep(DATAPatch) do |patch|
+      spec = T.cast(owner, SoftwareSpec)
+      patch.path = T.cast(spec.owner, ::Formula).path
+    end
   end
 
   sig { params(skip_downloaded: T::Boolean).void }
@@ -259,22 +262,8 @@ class Resource
   #   regex /foo-(\d+(?:\.\d+)+)\.tar/
   # end
   # ```
-  sig { params(block: T.nilable(T.proc.bind(Livecheck).void)).returns(T.untyped) }
-  def livecheck(&block)
-    return @livecheck unless block
-
-    @livecheck_defined = true
-    @livecheck.instance_eval(&block)
-  end
-
-  # Whether a livecheck specification is defined or not.
-  #
-  # It returns `true` when a `livecheck` block is present in the {Resource}
-  # and `false` otherwise.
-  sig { returns(T::Boolean) }
-  def livecheck_defined?
-    @livecheck_defined == true
-  end
+  sig { params(block: T.nilable(T.proc.bind(Livecheck).void)).returns(Livecheck) }
+  def livecheck(&block) = configure_livecheck(@livecheck, &block)
 
   sig { params(val: String).returns(Checksum) }
   def sha256(val)
@@ -409,7 +398,8 @@ class Resource
     sig { params(path: String).void }
     def initialize(path)
       super(File.basename(path))
-      @downloader = T.let(LocalBottleDownloadStrategy.new(Pathname(path)), LocalBottleDownloadStrategy)
+      downloader = LocalBottleDownloadStrategy.new(Pathname(path))
+      @downloader = T.let(downloader, LocalBottleDownloadStrategy)
     end
   end
 
@@ -445,9 +435,11 @@ class Resource
       @manifest_annotations = nil
     end
 
-    sig { override.params(_filename: Pathname).void }
-    def verify_download_integrity(_filename)
-      # We don't have a checksum, but we can at least try parsing it.
+    sig { override.params(filename: Pathname).void }
+    def verify_download_integrity(filename)
+      # Only a manifest fetched by digest has a checksum. Without one we can
+      # at least try parsing it.
+      super if checksum
       tab
     end
 
@@ -457,7 +449,7 @@ class Resource
 
       with_context(quiet: true) { verify_download_integrity(cached_download) }
       true
-    rescue Error
+    rescue Error, ChecksumMismatchError
       clear_cache
       false
     end
@@ -509,6 +501,16 @@ class Resource
       nil
     end
 
+    # The SHA-256 of each bottle's own manifest in a downloaded index, keyed
+    # by the SHA-256 of that bottle.
+    sig { returns(T::Hash[String, String]) }
+    def platform_manifest_sha256s
+      JSON.parse(cached_manifest).fetch("manifests").to_h do |manifest|
+        [manifest.fetch("annotations").fetch("sh.brew.bottle.digest"),
+         manifest.fetch("digest").delete_prefix("sha256:")]
+      end
+    end
+
     sig { override.returns(String) }
     def download_queue_type = "Bottle Manifest"
 
@@ -517,19 +519,32 @@ class Resource
 
     private
 
+    # The cache is not trusted, so a manifest fetched by digest is checked
+    # whenever it is read, and the bytes checked are the bytes parsed.
+    sig { returns(String) }
+    def cached_manifest
+      manifest = cached_download.read
+      if (expected = checksum) && expected != (actual = Checksum.new(Digest::SHA256.hexdigest(manifest)))
+        raise ChecksumMismatchError.new(cached_download, expected, actual)
+      end
+
+      manifest
+    end
+
     sig { returns(T::Hash[String, String]) }
     def manifest_annotations
       cached = @manifest_annotations
       return cached unless cached.nil?
 
       json = begin
-        JSON.parse(cached_download.read)
+        JSON.parse(cached_manifest)
       rescue JSON::ParserError
         raise Error, "The downloaded GitHub Packages manifest was corrupted or modified (it is not valid JSON): " \
                      "\n#{cached_download}"
       end
 
-      manifests = json["manifests"]
+      # A bottle's own manifest has layers where an index lists manifests.
+      manifests = json.key?("layers") ? [json] : json["manifests"]
       raise Error, "Missing 'manifests' section." if manifests.blank?
 
       manifests_annotations = manifests.filter_map { |m| m["annotations"] }

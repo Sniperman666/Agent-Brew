@@ -19,6 +19,7 @@ exec "${HOMEBREW_RUBY_PATH}" --enable-frozen-string-literal --disable=gems,did_y
 require "pathname"
 require "set"
 require "English"
+require_relative "../../package_constants"
 
 def mac?
   RUBY_PLATFORM[/darwin/]
@@ -55,7 +56,7 @@ class Cmd
     @keg_dirs = [opt, cellar].map { canonical_path(it) }
     @prefix_dirs = [prefix, cachedir, tmpdir].map { canonical_path(it) if it }
     # matches opt or Cellar prefix and formula name
-    @keg_regex = %r{(#{@keg_dirs.map { Regexp.escape(it) }.join("|")})/([\w+-.@]+)}
+    @keg_regex = %r{(#{@keg_dirs.map { Regexp.escape(it) }.join("|")})/(#{HOMEBREW_PACKAGE_NAME_REGEX.source})(?=/|\z)}
   end
 
   def split_args_at_double_dash(args)
@@ -87,6 +88,14 @@ class Cmd
     else
       :ccld
     end
+  end
+
+  def deployment_target
+    # Leave any target the build system set: clang rejects or overrides
+    # another platform's target when a macOS one is also present.
+    return if ENV.any? { |name, value| name.match?(/\A[A-Z]+_DEPLOYMENT_TARGET\z/) && !value.empty? }
+
+    ENV.fetch("HOMEBREW_MACOSX_DEPLOYMENT_TARGET", nil)
   end
 
   def tool
@@ -585,6 +594,11 @@ if __FILE__ == $PROGRAM_NAME
 
   args << { close_others: false }
   if mac?
+    # Without a deployment target, clang on macOS 27 and newer can target the
+    # running minor version (e.g. 27.2) instead of the major version (27.0).
+    # It is set here rather than in superenv so build systems don't see it.
+    deployment_target = cmd.deployment_target
+    ENV["MACOSX_DEPLOYMENT_TARGET"] = deployment_target if deployment_target
     exec "#{dirname}/xcrun", tool, *args
   else
     paths = ENV["PATH"].split(":")

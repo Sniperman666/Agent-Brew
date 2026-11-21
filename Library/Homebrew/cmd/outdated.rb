@@ -24,9 +24,8 @@ module Homebrew
         switch "--cask", "--casks",
                description: "List only outdated casks."
         flag   "--json",
-               description: "Print output in JSON format. There are two versions: `v1` and `v2`. " \
-                            "`v1` is deprecated and is currently the default if no version is specified. " \
-                            "`v2` prints outdated formulae and casks."
+               description: "Print outdated formulae and casks in JSON format. " \
+                            "The default and only supported version is `v2`."
         flag   "--minimum-version=", "--min-version=",
                description: "Only list a named formula or cask with an installed version below the given " \
                             "minimum version."
@@ -103,14 +102,10 @@ module Homebrew
       def select_outdated(formulae_or_casks)
         formulae_or_casks.select do |formula_or_cask|
           if formula_or_cask.is_a?(Formula)
-            if minimum_version.present?
-              formula_outdated_kegs(formula_or_cask).present?
-            else
-              formula_or_cask.outdated?(fetch_head: args.fetch_HEAD?)
-            end
+            formula_or_cask.outdated?(fetch_head: args.fetch_HEAD?, minimum_version:)
           else
             if (minimum_version = self.minimum_version.presence)
-              next MinimumVersion.cask_installed_below?(formula_or_cask, minimum_version)
+              next formula_or_cask.outdated?(minimum_version:)
             end
 
             cask_greedy = upgrade_greedy_cask?(args.greedy?, formula_or_cask)
@@ -127,42 +122,7 @@ module Homebrew
       sig { params(formulae_or_casks: T::Array[T.any(Formula, Cask::Cask)]).void }
       def print_outdated(formulae_or_casks)
         formulae_or_casks.each do |formula_or_cask|
-          if formula_or_cask.is_a?(Formula)
-            f = formula_or_cask
-
-            if verbose?
-              outdated_kegs = formula_outdated_kegs(f)
-              latest_formula = f.latest_formula
-
-              current_version = if minimum_version.present?
-                minimum_version
-              elsif f.alias_changed? && !latest_formula.latest_version_installed?
-                "#{latest_formula.name} (#{latest_formula.pkg_version})"
-              elsif f.head?
-                latest_head_version = f.latest_head_pkg_version(fetch_head: args.fetch_HEAD?)
-                if outdated_kegs.any? { |k| k.version.to_s == latest_head_version.to_s }
-                  # There is a newer HEAD but the version number has not changed.
-                  "latest HEAD"
-                else
-                  latest_head_version.to_s
-                end
-              else
-                latest_formula.pkg_version.to_s
-              end
-
-              outdated_versions = outdated_kegs.group_by { |keg| Formulary.from_keg(keg).full_name }
-                                               .sort_by { |full_name, _kegs| full_name }
-                                               .map do |full_name, kegs|
-                "#{full_name} (#{kegs.map(&:version).join(", ")})"
-              end.join(", ")
-
-              pinned_version = " [pinned at #{f.pinned_version}]" if f.pinned?
-
-              puts "#{outdated_versions} < #{current_version}#{pinned_version}"
-            else
-              puts f.full_installed_specified_name
-            end
-          else
+          unless formula_or_cask.is_a?(Formula)
             c = formula_or_cask
 
             if minimum_version.present?
@@ -177,6 +137,43 @@ module Homebrew
               puts c.outdated_info(upgrade_greedy_cask?(args.greedy?, formula_or_cask), verbose?,
                                    false, args.greedy_latest?, args.greedy_auto_updates?)
             end
+
+            next
+          end
+
+          f = formula_or_cask
+
+          if verbose?
+            outdated_kegs = formula_outdated_kegs(f)
+            latest_formula = f.latest_formula
+
+            current_version = if minimum_version.present?
+              minimum_version
+            elsif f.alias_changed? && !latest_formula.latest_version_installed?
+              "#{latest_formula.name} (#{latest_formula.pkg_version})"
+            elsif f.head?
+              latest_head_version = f.latest_head_pkg_version(fetch_head: args.fetch_HEAD?)
+              if outdated_kegs.any? { |k| k.version.to_s == latest_head_version.to_s }
+                # There is a newer HEAD but the version number has not changed.
+                "latest HEAD"
+              else
+                latest_head_version.to_s
+              end
+            else
+              latest_formula.pkg_version.to_s
+            end
+
+            outdated_versions = outdated_kegs.group_by { |keg| Formulary.from_keg(keg).full_name }
+                                             .sort_by { |full_name, _kegs| full_name }
+                                             .map do |full_name, kegs|
+              "#{full_name} (#{kegs.map(&:version).join(", ")})"
+            end.join(", ")
+
+            pinned_version = " [pinned at #{f.pinned_version}]" if f.pinned?
+
+            puts "#{outdated_versions} < #{current_version}#{pinned_version}"
+          else
+            puts f.full_installed_specified_name
           end
         end
       end
@@ -218,11 +215,10 @@ module Homebrew
                 pinned:             c.pinned?,
                 pinned_version:     c.pinned_version }
             else
-              T.cast(
-                c.outdated_info(upgrade_greedy_cask?(args.greedy?, formula_or_cask),
-                                verbose?, true, args.greedy_latest?, args.greedy_auto_updates?),
-                T::Hash[Symbol, T.untyped],
-              )
+              greedy = upgrade_greedy_cask?(args.greedy?, formula_or_cask)
+              info = c.outdated_info(greedy,
+                                     verbose?, true, args.greedy_latest?, args.greedy_auto_updates?)
+              T.cast(info, T::Hash[Symbol, T.untyped])
             end
           end
         end
@@ -249,10 +245,8 @@ module Homebrew
 
       sig { returns(T::Array[Formula]) }
       def outdated_formulae
-        formulae = T.cast(
-          select_outdated(args.named.to_resolved_formulae.presence || Formula.installed).sort,
-          T::Array[Formula],
-        )
+        formulae = select_outdated(args.named.to_resolved_formulae.presence || Formula.installed).sort
+        formulae = T.cast(formulae, T::Array[Formula])
         return formulae unless args.vulnerable?
 
         require "vulns"
@@ -291,12 +285,8 @@ module Homebrew
       def upgrade_greedy_cask?(greedy, cask)
         return true if greedy
 
-        @greedy_list ||= T.let(
-          begin
-            upgrade_greedy_casks = Homebrew::EnvConfig.upgrade_greedy_casks.presence
-            upgrade_greedy_casks&.split || []
-          end, T.nilable(T::Array[String])
-        )
+        @greedy_list ||= T.let(nil, T.nilable(T::Array[String]))
+        @greedy_list ||= Homebrew::EnvConfig.upgrade_greedy_casks.to_s.split
 
         @greedy_list.include?(cask.token)
       end

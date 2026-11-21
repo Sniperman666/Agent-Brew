@@ -127,6 +127,8 @@ RSpec.describe Cask::DSL, :cask, :no_api do
     end
 
     context "with a different arm and intel checksum" do
+      before { Homebrew::SimulateSystem.os = :macos }
+
       let(:cask) do
         Cask::Cask.new("checksum-cask") do
           sha256 arm: "imasha2arm", intel: "imasha2intel"
@@ -149,6 +151,28 @@ RSpec.describe Cask::DSL, :cask, :no_api do
         end
 
         it "stores only the intel checksum" do
+          expect(cask.sha256).to eq("imasha2intel")
+        end
+      end
+    end
+
+    context "with a checksum for only one architecture" do
+      it "stores a lone intel checksum" do
+        Homebrew::SimulateSystem.with(os: :macos, arch: :intel) do
+          cask = Cask::Cask.new("checksum-cask") do
+            sha256 intel: "imasha2intel"
+          end
+
+          expect(cask.sha256).to eq("imasha2intel")
+        end
+      end
+
+      it "stores a lone x86_64 checksum" do
+        Homebrew::SimulateSystem.with(os: :macos, arch: :intel) do
+          cask = Cask::Cask.new("checksum-cask") do
+            sha256 x86_64: "imasha2intel"
+          end
+
           expect(cask.sha256).to eq("imasha2intel")
         end
       end
@@ -215,6 +239,43 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       expect(cask.autobump?).to be(true)
     end
 
+    it "uses the explicit reason when version :latest appears first" do
+      cask = Cask::Cask.new("test-cask") do
+        version :latest
+        no_autobump! because: :bumped_by_upstream
+      end
+
+      expect(cask).to have_attributes(autobump?: false, no_autobump_message: :bumped_by_upstream)
+    end
+
+    it "uses the explicit reason when the extract_plist strategy appears first" do
+      cask = Cask::Cask.new("test-cask") do
+        livecheck { strategy :extract_plist }
+        no_autobump! because: :bumped_by_upstream
+      end
+
+      expect(cask.no_autobump_message).to eq(:bumped_by_upstream)
+    end
+
+    it "preserves an explicit reason when automatic exclusions appear later" do
+      cask = Cask::Cask.new("test-cask") do
+        no_autobump! because: :bumped_by_upstream
+        version :latest
+        livecheck { strategy :extract_plist }
+      end
+
+      expect(cask.no_autobump_message).to eq(:bumped_by_upstream)
+    end
+
+    it "rejects duplicate explicit reasons" do
+      expect do
+        Cask::Cask.new("test-cask") do
+          no_autobump! because: :bumped_by_upstream
+          no_autobump! because: :incompatible_version_format
+        end
+      end.to raise_error(Cask::CaskInvalidError, /'no_autobump!' stanza may only appear once/)
+    end
+
     it "rejects the disabled reason in a current cask" do
       expect do
         Cask::Cask.new("test-cask") do
@@ -245,19 +306,9 @@ RSpec.describe Cask::DSL, :cask, :no_api do
         end
       RUBY
 
-      expect { Cask::CaskLoader.load(caskfile) }.to raise_error(Cask::CaskUnreadableError, /'because' argument/)
-    end
-
-    it "rejects the removed reason in a current cask loaded from a URI", :needs_utils_curl do
-      caskfile = mktmpdir/"test-cask.rb"
-      caskfile.write <<~RUBY
-        cask "test-cask" do
-          no_autobump! because: :requires_manual_review
-        end
-      RUBY
-
-      expect { Cask::CaskLoader.load("file://#{caskfile}") }
-        .to raise_error(Cask::CaskUnreadableError, /'because' argument/)
+      expect do
+        Cask::CaskLoader.from_path(caskfile)
+      end.to raise_error(Cask::CaskUnreadableError, /'because' argument/)
     end
 
     context "when no_autobump! is set" do
@@ -471,6 +522,16 @@ RSpec.describe Cask::DSL, :cask, :no_api do
   describe "homepage stanza" do
     let(:token) { "invalid-two-homepage" }
 
+    it "clears the browser check when a platform overrides the homepage" do
+      Homebrew::SimulateSystem.with(os: :macos) do
+        cask = Cask::Cask.new("homepage-override") do
+          homepage "https://brew.sh/", browsed: "2026-07-26"
+          on_macos { homepage "https://docs.brew.sh/" }
+        end
+        expect(cask.homepage_browsed).to be_nil
+      end
+    end
+
     it "prevents defining multiple homepages" do
       expect { cask }.to raise_error(Cask::CaskInvalidError, /'homepage' stanza may only appear once/)
     end
@@ -592,7 +653,7 @@ RSpec.describe Cask::DSL, :cask, :no_api do
       let(:token) { "with-depends-on-macos-symbol" }
 
       it "creates a minimum MacOSRequirement" do
-        expect(cask.depends_on.macos).to eq(MacOSRequirement.new([MacOS.version.to_sym], comparator: ">="))
+        expect(cask.depends_on.macos).to eq(MacOSRequirement.new([:big_sur], comparator: ">="))
       end
     end
 
@@ -648,6 +709,16 @@ RSpec.describe Cask::DSL, :cask, :no_api do
   end
 
   describe "depends_on linux" do
+    it "allows an OS-scoped Linux requirement alongside a top-level one" do
+      Homebrew::SimulateSystem.with(os: :linux) do
+        cask = Cask::Cask.new("linux-only") do
+          depends_on :linux
+          on_linux { depends_on :linux }
+        end
+        expect(cask.supports_macos?).to be(false)
+      end
+    end
+
     context "when bare :linux is used" do
       let(:token) { "with-depends-on-linux-bare" }
 
@@ -711,11 +782,11 @@ RSpec.describe Cask::DSL, :cask, :no_api do
 
   describe "conflicts_with cask" do
     let(:local_caffeine) do
-      Cask::CaskLoader.load(cask_path("local-caffeine"))
+      Cask::CaskLoader.from_path(cask_path("local-caffeine"))
     end
 
     let(:with_conflicts_with) do
-      Cask::CaskLoader.load(cask_path("with-conflicts-with"))
+      Cask::CaskLoader.from_path(cask_path("with-conflicts-with"))
     end
 
     it "raises an error when a conflicting cask is already installed" do
@@ -790,10 +861,13 @@ RSpec.describe Cask::DSL, :cask, :no_api do
     context "when specified multiple times" do
       let(:token) { "with-conflicts-with-multiple" }
 
-      it "merges and deduplicates all conflicts_with stanzas" do
-        os_conflict = OS.mac? ? "macos-caffeine" : "linux-caffeine"
-        expect(cask.conflicts_with[:cask])
-          .to eq(Set.new(["local-caffeine", "with-caffeine", os_conflict]))
+      test_each([:macos, :linux]) do |os|
+        it "merges and deduplicates all conflicts_with stanzas on #{os}" do
+          Homebrew::SimulateSystem.with(os:) do
+            expect(cask.conflicts_with[:cask])
+              .to eq(Set.new(["local-caffeine", "with-caffeine", "#{os}-caffeine"]))
+          end
+        end
       end
     end
 

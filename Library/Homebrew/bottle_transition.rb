@@ -33,7 +33,8 @@ class BottleTransition
       end
     end
     base_branch = ENV.fetch("GITHUB_BASE_REF", nil).presence
-    @base_ref = T.let(base_ref || (base_branch ? "origin/#{base_branch}" : "origin/HEAD"), String)
+    base_ref ||= (base_branch ? "origin/#{base_branch}" : "origin/HEAD")
+    @base_ref = T.let(base_ref, String)
     @base_revision = T.let(nil, T.nilable(String))
     @required = T.let({}, T::Hash[String, T::Boolean])
   end
@@ -45,7 +46,7 @@ class BottleTransition
     return false if formula.disabled?
 
     compatible = Homebrew::SimulateSystem.with(os: MACOS, arch: :arm) do
-      candidate = TestRunnerFormula.new(Formulary.factory(formula.path))
+      candidate = TestRunnerFormula.new(Formulary.from_path(formula.path))
       candidate.compatible?(platform: :macos, arch: :arm64, macos_version: MacOSVersion.from_symbol(MACOS))
     end
     return false unless compatible

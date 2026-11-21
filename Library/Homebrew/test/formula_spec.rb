@@ -283,6 +283,98 @@ RSpec.describe Formula do
     end
   end
 
+  describe "#deps" do
+    let(:f) do
+      formula "dependency-lookup" do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+        depends_on "postgresql-client"
+        depends_on "postgresql@17" => :build
+        depends_on "postgresql" => :test
+        depends_on "user/tap/postgresql@18"
+        depends_on "ffmpeg@7"
+        depends_on "ffmpeg-full"
+        depends_on "ffmpeg@7-full"
+      end
+    end
+
+    it "returns all direct dependencies when no name is given" do
+      expect(f.deps).to eq(f.active_spec.deps)
+    end
+
+    it "finds direct dependencies by base name in declaration order" do
+      expect(f.deps("postgresql").map(&:name))
+        .to eq ["postgresql@17", "postgresql", "user/tap/postgresql@18"]
+    end
+
+    it "can limit matches to a tap" do
+      expect(f.deps("user/tap/postgresql").map(&:name)).to eq ["user/tap/postgresql@18"]
+    end
+
+    it "finds both unversioned and versioned full formulae" do
+      expect(f.deps("ffmpeg-full").map(&:name)).to eq ["ffmpeg-full", "ffmpeg@7-full"]
+    end
+
+    it "accepts a regular expression" do
+      expect(f.deps(/\Apostgresql@\d+\z/).map(&:name)).to eq ["postgresql@17", "user/tap/postgresql@18"]
+    end
+
+    it "keeps dependency tag filters available on filtered dependencies" do
+      expect(f.deps("postgresql").build.map(&:name)).to eq ["postgresql@17"]
+    end
+
+    it "returns an empty collection when no dependency matches" do
+      expect(f.deps("sqlite")).to be_empty
+    end
+  end
+
+  describe "#dep" do
+    let(:f) do
+      formula "dependency-lookup" do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+        depends_on "openssl@4" => :build
+        depends_on "openssl@4" => :test
+        depends_on "python@3.14"
+        depends_on "python@3.15"
+      end
+    end
+
+    it "returns the dependency when its name is declared with separate tags" do
+      expect(f.dep("openssl").name).to eq("openssl@4")
+    end
+
+    it "raises a descriptive error when no dependency matches" do
+      expect { f.dep("llvm") }
+        .to raise_error(RuntimeError,
+                        '`dependency-lookup` must declare exactly one dependency matching "llvm"; found none.')
+    end
+
+    it "raises a descriptive error when distinct dependency names match" do
+      expect { f.dep("python") }
+        .to raise_error(RuntimeError, '`dependency-lookup` must declare exactly one dependency matching "python"; ' \
+                                      "found python@3.14, python@3.15.")
+    end
+  end
+
+  describe "#python3_interpreters" do
+    it "returns one libexec interpreter path for each direct versioned Python 3 dependency" do
+      f = formula "multiple-python-interpreters" do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+        depends_on "python"
+        depends_on "python@3.14" => :build
+        depends_on "python@3.14" => :test
+        depends_on "user/tap/python@3.13" => [:build, :test]
+      end
+
+      expect(f.python3_interpreters).to eq [
+        HOMEBREW_PREFIX/"opt/python@3.14/libexec/bin/python",
+        HOMEBREW_PREFIX/"opt/python@3.13/libexec/bin/python",
+      ]
+    end
+  end
+
   describe "#python3" do
     it "returns the stable executable for a direct Python dependency" do
       f = formula "python-runtime-dependent" do
@@ -993,6 +1085,27 @@ RSpec.describe Formula do
     end
   end
 
+  describe "#latest_head_pkg_version" do
+    it "returns the installed version when the head spec is not a VCS" do
+      f = formula do
+        T.bind(self, T.class_of(Formula))
+        url "foo"
+        version "2.0"
+        head "foo.tar.gz"
+      end
+
+      prefix = f.rack/"HEAD"
+      prefix.mkpath
+
+      tab = Tab.empty
+      tab.tabfile = prefix/AbstractTab::FILENAME
+      tab.source["versions"] = { "stable" => "1.0" }
+      tab.write
+
+      expect(f.latest_head_pkg_version).to eq(PkgVersion.new(Version.new("HEAD"), 0))
+    end
+  end
+
   specify "equality" do
     x = Testball.new
     y = Testball.new
@@ -1096,6 +1209,22 @@ RSpec.describe Formula do
     end
   end
 
+  describe "::rack_installed?" do
+    it "is true when the rack has a keg" do
+      (HOMEBREW_CELLAR/"foo/1.0").mkpath
+      expect(described_class.rack_installed?("homebrew/core/foo")).to be(true)
+    end
+
+    it "is false when the rack is empty" do
+      (HOMEBREW_CELLAR/"foo").mkpath
+      expect(described_class.rack_installed?("foo")).to be(false)
+    end
+
+    it "is false when there is no rack" do
+      expect(described_class.rack_installed?("foo")).to be(false)
+    end
+  end
+
   describe "::installed_with_alias_path" do
     specify "with alias path with nil" do
       expect(described_class.installed_with_alias_path(nil)).to be_empty
@@ -1168,6 +1297,15 @@ RSpec.describe Formula do
         homepage browsed: "2026-07-26"
       end
     end.to raise_error(ArgumentError, "`browsed` requires a homepage URL")
+  end
+
+  it "clears the browser check when a formula changes homepage" do
+    klass = Class.new(Formula) do
+      homepage "https://brew.sh/", browsed: "2026-07-26"
+      homepage "https://docs.brew.sh/"
+    end
+
+    expect(klass.homepage_browsed).to be_nil
   end
 
   specify "spec integration" do
@@ -1619,6 +1757,11 @@ RSpec.describe Formula do
   end
 
   describe "#livecheck_defined?" do
+    it "returns the configured livecheck from a formula block" do
+      klass = Class.new(described_class)
+      expect(klass.livecheck { skip "archived" }).to equal(klass.livecheck)
+    end
+
     specify "no `livecheck` block defined" do
       f = formula do
         T.bind(self, T.class_of(Formula))
@@ -1885,7 +2028,7 @@ RSpec.describe Formula do
       allow(DevelopmentTools).to receive_messages(needs_libc_formula?: false, needs_compiler_formula?: false)
 
       allow(tap_loader).to receive(:get_formula).and_raise(RuntimeError, "tried resolving tap formula")
-      allow(Formulary).to receive(:loader_for).with("foo/bar/f1", from: nil).and_return(tap_loader)
+      allow(Formulary).to receive(:loader_for).with("foo/bar/f1").and_return(tap_loader)
 
       f2_path = Tap.fetch("baz", "qux").path/"Formula/f2.rb"
       stub_formula_loader(
@@ -1967,8 +2110,87 @@ RSpec.describe Formula do
       allow(f).to receive(:any_installed_keg).and_return(keg)
     end
 
-    it "returns empty when no tab runtime_dependencies data" do
+    it "returns empty when no keg is installed" do
+      allow(f).to receive_messages(any_installed_keg:               nil,
+                                   declared_runtime_dependencies:   [Dependency.new("baz")],
+                                   undeclared_runtime_dependencies: [])
+      expect(f.missing_dependencies).to be_empty
+    end
+
+    it "falls back to formula definitions when the tab has no runtime_dependencies data" do
+      allow(f).to receive_messages(declared_runtime_dependencies:   [Dependency.new("baz")],
+                                   undeclared_runtime_dependencies: [])
       allow(keg).to receive(:runtime_dependencies).and_return(nil)
+      expect(f.missing_dependencies.map(&:name)).to eq(["baz"])
+    end
+
+    it "does not load untrusted dependencies when the tab has no runtime_dependencies data", :trust_store do
+      dependency_name = "untrusted/tap/dependency"
+      formula = formula("foo") do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+        depends_on dependency_name
+      end
+
+      allow(formula).to receive(:any_installed_keg).and_return(keg)
+      allow(keg).to receive_messages(runtime_dependencies: nil, find: [])
+      allow(Homebrew::EnvConfig).to receive(:no_require_tap_trust?).and_return(false)
+      allow(Homebrew::Trust).to receive(:trusted?).with(:formula, dependency_name).and_return(false)
+      expect(Formulary).not_to receive(:factory).with(dependency_name, any_args)
+
+      expect(formula.missing_dependencies(hide: ["dependency"]).map(&:name)).to eq([dependency_name])
+    end
+
+    it "does not expand unqualified dependencies from untrusted taps", :trust_store do
+      dependency_name = "dependency"
+      formula = formula("foo") do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+        depends_on dependency_name
+      end
+      untrusted_tap = Tap.fetch("untrusted/tap")
+      loader = instance_double(Formulary::FormulaLoader, name: dependency_name, tap: untrusted_tap)
+
+      allow(formula).to receive(:any_installed_keg).and_return(keg)
+      allow(keg).to receive_messages(runtime_dependencies: nil, find: [])
+      allow(Homebrew::EnvConfig).to receive(:no_require_tap_trust?).and_return(false)
+      allow(Formulary).to receive(:loader_for).and_call_original
+      allow(Formulary).to receive(:loader_for).with(dependency_name, warn: false).and_return(loader)
+      allow(Homebrew::Trust).to receive(:trusted?)
+        .with(:formula, "#{untrusted_tap}/#{dependency_name}").and_return(false)
+      expect(Formulary).not_to receive(:factory).with(dependency_name, any_args)
+
+      expect(formula.missing_dependencies(hide: [dependency_name]).map(&:name)).to eq([dependency_name])
+    end
+
+    it "checks canonical names for untrusted aliases and respects hide", :trust_store do
+      dependency_name = "untrusted/tap/old"
+      formula = formula("foo") do
+        T.bind(self, T.class_of(Formula))
+        url "foo-1.0"
+        depends_on dependency_name
+      end
+      untrusted_tap = Tap.fetch("untrusted/tap")
+      loader = instance_double(Formulary::FormulaLoader, name: "new", tap: untrusted_tap)
+
+      allow(formula).to receive(:any_installed_keg).and_return(keg)
+      allow(keg).to receive_messages(runtime_dependencies: nil, find: [])
+      allow(Homebrew::EnvConfig).to receive(:no_require_tap_trust?).and_return(false)
+      allow(Formulary).to receive(:loader_for).and_call_original
+      allow(Formulary).to receive(:loader_for).with(dependency_name, any_args).and_return(loader)
+      allow(Homebrew::Trust).to receive(:trusted?)
+        .with(:formula, "#{untrusted_tap}/new").and_return(false)
+      expect(Formulary).not_to receive(:factory).with(dependency_name, any_args)
+      (HOMEBREW_CELLAR/"new").mkpath
+
+      expect(formula.missing_dependencies.map(&:name)).to be_empty
+      expect(formula.missing_dependencies(hide: ["old"]).map(&:name)).to eq([dependency_name])
+      expect(formula.missing_dependencies(hide: ["new"]).map(&:name)).to eq([dependency_name])
+    end
+
+    it "does not fall back to formula definitions when the tab has an empty runtime_dependencies list" do
+      allow(f).to receive(:declared_runtime_dependencies).and_return([Dependency.new("baz")])
+      allow(keg).to receive(:runtime_dependencies).and_return([])
       expect(f.missing_dependencies).to be_empty
     end
 
@@ -2042,6 +2264,40 @@ RSpec.describe Formula do
     end
   end
 
+  describe "#incompatible?" do
+    it "is true when an architecture requirement isn't met" do
+      allow(Hardware::CPU).to receive(:type).and_return(:arm)
+      f = formula do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/example-1.0.tar.gz"
+        depends_on arch: :x86_64
+      end
+
+      expect(f.incompatible?).to be(true)
+    end
+
+    it "ignores requirements that depend on more than the platform" do
+      f = formula do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/example-1.0.tar.gz"
+        depends_on xcode: "99.0"
+      end
+
+      expect(f.incompatible?).to be(false)
+    end
+
+    it "ignores requirements that are only needed to build" do
+      allow(Hardware::CPU).to receive(:type).and_return(:arm)
+      f = formula do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/example-1.0.tar.gz"
+        depends_on arch: [:x86_64, :build]
+      end
+
+      expect(f.incompatible?).to be(false)
+    end
+  end
+
   specify "requirements" do
     # don't try to load/fetch gcc/glibc
     allow(DevelopmentTools).to receive_messages(needs_libc_formula?: false, needs_compiler_formula?: false)
@@ -2104,6 +2360,20 @@ RSpec.describe Formula do
     expect(h["versions"]["stable"]).to eq("1.0")
     expect(h["versions"]["bottle"]).to be_truthy
     expect(h["patches"]).to eq([])
+  end
+
+  specify "#bottle_hash includes the manifest digest" do
+    f = formula "foo" do
+      T.bind(self, T.class_of(Formula))
+      url "foo-1.0"
+
+      bottle do
+        manifest_sha256 TEST_SHA256
+        sha256 cellar: :any, Utils::Bottles.tag.to_sym => TEST_SHA256
+      end
+    end
+
+    expect(f.bottle_hash["manifest_sha256"]).to eq(TEST_SHA256)
   end
 
   it "includes existing and missing SBOM paths for each installed keg" do
@@ -2533,9 +2803,46 @@ RSpec.describe Formula do
       expect(h).to be_a(Hash)
       expect(JSON.pretty_generate(h["variations"])).to eq expected_variations.strip
     end
+
+    it "includes compiler-dependent dependencies in system variations" do
+      mktmpdir do |path|
+        formula_path = path/"foo-compiler-variations.rb"
+        formula_path.write <<~RUBY
+          class FooCompilerVariations < Formula
+            url "file://#{TEST_FIXTURE_DIR}/tarballs/testball-0.1.tbz"
+            sha256 TESTBALL_SHA256
+
+            if DevelopmentTools.clang_build_version >= Version.new("1600")
+              depends_on "llvm" => :build
+            end
+          end
+        RUBY
+        stub_const("OnSystem::VALID_OS_ARCH_TAGS", [
+          Utils::Bottles::Tag.new(system: :monterey, arch: :intel),
+          Utils::Bottles::Tag.new(system: :sonoma, arch: :intel),
+        ])
+
+        hash = Homebrew::SimulateSystem.with(os: :monterey, arch: :intel) do
+          Formulary.from_path(formula_path).to_hash_with_variations(include_compiler_variations: true)
+        end
+
+        expect([
+          hash.fetch("build_dependencies"),
+          hash.dig("variations", :sonoma, "build_dependencies"),
+        ]).to eq([[], ["llvm"]])
+      end
+    end
   end
 
   describe "#eligible_kegs_for_cleanup" do
+    def setup_keg(prefix, versions = {})
+      prefix.mkpath
+      tab = Tab.empty
+      tab.tabfile = prefix/AbstractTab::FILENAME
+      tab.versions.merge!(versions)
+      tab.write
+    end
+
     it "returns Kegs eligible for cleanup" do
       f1 = Class.new(Testball) do
         version("1.0")
@@ -2584,6 +2891,106 @@ RSpec.describe Formula do
       expect(f2).to be_latest_version_installed
       expect(f3).to be_latest_version_installed
       expect(f3.eligible_kegs_for_cleanup).to eq([Keg.new(f2.prefix)])
+    end
+
+    specify "with an older linked Keg" do
+      f1 = Class.new(Testball) { version("0.1") }.new
+      f2 = Class.new(Testball) { version("0.2") }.new
+
+      f1.brew { f1.install }
+      f2.brew { f2.install }
+      HOMEBREW_LINKED_KEGS.mkpath
+      FileUtils.ln_s f1.prefix, HOMEBREW_LINKED_KEGS/f1.name
+
+      expect(f2.eligible_kegs_for_cleanup(quiet: true)).to be_empty
+    end
+
+    specify "without the latest version installed and a single Keg" do
+      f = Class.new(Testball) { version("0.2") }.new
+      f.prefix("0.1").mkpath
+
+      expect { f.eligible_kegs_for_cleanup }.not_to output.to_stderr
+    end
+
+    context "without the latest version installed" do
+      let(:f) { Class.new(Testball) { version("0.3") }.new }
+
+      before do
+        %w[0.1 0.2].each { |version| setup_keg(f.prefix(version)) }
+      end
+
+      it "returns all but the newest Keg" do
+        expect(f.eligible_kegs_for_cleanup).to eq([Keg.new(f.prefix("0.1"))])
+      end
+
+      it "warns about the Keg it keeps" do
+        expect { f.eligible_kegs_for_cleanup }
+          .to output(%r{Skipping .*/0\.2: most recent version 0\.3 not installed}).to_stderr
+      end
+
+      it "doesn't warn if pinned" do
+        f.pin
+
+        expect { f.eligible_kegs_for_cleanup }.not_to output.to_stderr
+      end
+
+      it "keeps an older linked Keg" do
+        HOMEBREW_LINKED_KEGS.mkpath
+        FileUtils.ln_s f.prefix("0.1"), HOMEBREW_LINKED_KEGS/f.name
+
+        expect(f.eligible_kegs_for_cleanup(quiet: true)).to be_empty
+      end
+    end
+
+    specify "without the latest version installed and a newer `version_scheme`" do
+      f = Class.new(Testball) do
+        version("0.1.1")
+        version_scheme(1)
+      end.new
+
+      { "0.1" => 1, "0.2" => 0 }.each do |version, version_scheme|
+        setup_keg(f.prefix(version), "version_scheme" => version_scheme)
+      end
+
+      expect(f.eligible_kegs_for_cleanup).to eq([Keg.new(f.prefix("0.2"))])
+    end
+
+    specify "without the latest version installed after a downgrade like `openssl@3` 3.6.5 to 3.5.9" do
+      f = Class.new(Testball) do
+        version("3.5.9")
+        version_scheme(1)
+      end.new
+      %w[3.6.2 3.6.3 3.6.5].each { |version| setup_keg(f.prefix(version)) }
+
+      expect(f.eligible_kegs_for_cleanup).to contain_exactly(Keg.new(f.prefix("3.6.2")), Keg.new(f.prefix("3.6.3")))
+    end
+
+    specify "without the latest version installed and outdated HEAD Kegs" do
+      f = Class.new(Testball) do
+        version("0.3")
+        head("foo")
+      end.new
+
+      %w[0.1 0.2 HEAD-000000 HEAD-111111].each { |version| setup_keg(f.prefix(version), "stable" => "0.2") }
+
+      expect(f.eligible_kegs_for_cleanup).to eq([Keg.new(f.prefix("0.1"))])
+    end
+
+    context "without the latest version installed and an incomplete newer Keg" do
+      let(:f) { Class.new(Testball) { version("0.3") }.new }
+
+      before do
+        setup_keg(f.prefix("0.1"))
+        f.prefix("0.2").mkpath
+      end
+
+      it "returns nothing" do
+        expect(f.eligible_kegs_for_cleanup).to be_empty
+      end
+
+      it "doesn't warn" do
+        expect { f.eligible_kegs_for_cleanup }.not_to output.to_stderr
+      end
     end
 
     specify "with HEAD installed" do
@@ -3210,6 +3617,54 @@ RSpec.describe Formula do
   end
 
   describe "OS support" do
+    it "preserves an enclosing OS block when entering a software spec" do
+      Homebrew::SimulateSystem.with(os: :tahoe) do
+        f = formula do
+          T.bind(self, T.class_of(Formula))
+          url "https://brew.sh/test-1.0.tar.gz"
+          on_macos { stable { depends_on macos: :ventura } }
+        end
+        expect(f.supports_linux?).to be(true)
+      end
+    end
+
+    it "detects platform blocks declared inside a software spec for API variations" do
+      f = formula do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/test-1.0.tar.gz"
+        head do
+          url "https://brew.sh/test.git", branch: "main"
+          on_macos { depends_on macos: :ventura }
+        end
+      end
+      expect(f.on_system_blocks_exist?).to be(true)
+    end
+
+    it "requires macOS when an architecture block declares the requirement" do
+      Homebrew::SimulateSystem.with(os: :linux, arch: :arm) do
+        f = formula do
+          T.bind(self, T.class_of(Formula))
+          url "https://brew.sh/test-1.0.tar.gz"
+          on_arm { depends_on macos: :ventura }
+        end
+        expect(f.supports_linux?).to be(false)
+      end
+    end
+
+    it "keeps later dependencies in the outer OS block after a nested block" do
+      Homebrew::SimulateSystem.with(os: :tahoe, arch: :arm) do
+        f = formula do
+          T.bind(self, T.class_of(Formula))
+          url "https://brew.sh/test-1.0.tar.gz"
+          on_macos do
+            on_arm { depends_on "foo" }
+            depends_on macos: :ventura
+          end
+        end
+        expect(f.supports_linux?).to be(true)
+      end
+    end
+
     it "returns false for Linux when macOS is required at the top level" do
       f = formula do
         T.bind(self, T.class_of(Formula))
@@ -3271,6 +3726,15 @@ RSpec.describe Formula do
       end.to raise_error(ArgumentError, "`depends_on :macos` cannot be combined with another macOS `depends_on`")
     end
 
+    it "does not allow duplicate top-level Linux requirements" do
+      expect do
+        Class.new(Formula) do
+          depends_on :linux
+          depends_on :linux
+        end
+      end.to raise_error(ArgumentError, /Only a single 'depends_on linux' is allowed/)
+    end
+
     it "returns false for Linux when maximum macOS is required at the top level" do
       f = formula do
         T.bind(self, T.class_of(Formula))
@@ -3307,7 +3771,7 @@ RSpec.describe Formula do
     end
   end
 
-  describe "#on_macos", :needs_macos do
+  describe "#on_macos and #on_linux" do
     let(:f) do
       Class.new(Testball) do
         attr_reader :test
@@ -3325,33 +3789,13 @@ RSpec.describe Formula do
       end.new
     end
 
-    it "only calls code within on_macos" do
-      f.brew { f.install }
-      expect(f.test).to eq(1)
-    end
-  end
-
-  describe "#on_linux", :needs_linux do
-    let(:f) do
-      Class.new(Testball) do
-        attr_reader :test
-
-        def install
-          T.bind(self, Formula)
-          @test = 0
-          on_macos do
-            @test = 1
-          end
-          on_linux do
-            @test = 2
-          end
+    test_each_hash({ macos: 1, linux: 2 }) do |os, expected|
+      it "only calls code within on_#{os}" do
+        Homebrew::SimulateSystem.with(os:) do
+          f.install
+          expect(f.test).to eq(expected)
         end
-      end.new
-    end
-
-    it "only calls code within on_linux" do
-      f.brew { f.install }
-      expect(f.test).to eq(2)
+      end
     end
   end
 
@@ -3375,48 +3819,48 @@ RSpec.describe Formula do
       end.new
     end
 
-    it "doesn't call code on Sequoia", :needs_macos do
+    it "doesn't call code on Sequoia" do
       Homebrew::SimulateSystem.with os: :sequoia do
-        f.brew { f.install }
+        f.install
         expect(f.foo).to eq(0)
         expect(f.bar).to eq(0)
       end
     end
 
-    it "calls code on Linux", :needs_linux do
+    it "calls code on Linux" do
       Homebrew::SimulateSystem.with os: :linux do
-        f.brew { f.install }
+        f.install
         expect(f.foo).to eq(1)
         expect(f.bar).to eq(1)
       end
     end
 
-    it "calls code within `on_system :linux, macos: :tahoe` on Tahoe", :needs_macos do
+    it "calls code within `on_system :linux, macos: :tahoe` on Tahoe" do
       Homebrew::SimulateSystem.with os: :tahoe do
-        f.brew { f.install }
+        f.install
         expect(f.foo).to eq(1)
         expect(f.bar).to eq(0)
       end
     end
 
-    it "calls code within `on_system :linux, macos: :sonoma_or_older` on Sonoma", :needs_macos do
+    it "calls code within `on_system :linux, macos: :sonoma_or_older` on Sonoma" do
       Homebrew::SimulateSystem.with os: :sonoma do
-        f.brew { f.install }
+        f.install
         expect(f.foo).to eq(0)
         expect(f.bar).to eq(1)
       end
     end
 
-    it "calls code within `on_system :linux, macos: :sonoma_or_older` on Ventura", :needs_macos do
+    it "calls code within `on_system :linux, macos: :sonoma_or_older` on Ventura" do
       Homebrew::SimulateSystem.with os: :ventura do
-        f.brew { f.install }
+        f.install
         expect(f.foo).to eq(0)
         expect(f.bar).to eq(1)
       end
     end
   end
 
-  describe "on_{os_version} blocks", :needs_macos do
+  describe "on_{os_version} blocks" do
     let(:f) do
       Class.new(Testball) do
         attr_reader :test
@@ -3439,35 +3883,35 @@ RSpec.describe Formula do
 
     it "only calls code within `on_sequoia`" do
       Homebrew::SimulateSystem.with os: :tahoe do
-        f.brew { f.install }
+        f.install
         expect(f.test).to eq(1)
       end
     end
 
     it "only calls code within `on_sequoia :or_newer`" do
       Homebrew::SimulateSystem.with os: :sequoia do
-        f.brew { f.install }
+        f.install
         expect(f.test).to eq(1)
       end
     end
 
     it "only calls code within `on_sonoma`" do
       Homebrew::SimulateSystem.with os: :sonoma do
-        f.brew { f.install }
+        f.install
         expect(f.test).to eq(2)
       end
     end
 
     it "only calls code within `on_ventura`" do
       Homebrew::SimulateSystem.with os: :ventura do
-        f.brew { f.install }
+        f.install
         expect(f.test).to eq(3)
       end
     end
 
     it "only calls code within `on_ventura :or_older`" do
       Homebrew::SimulateSystem.with os: :monterey do
-        f.brew { f.install }
+        f.install
         expect(f.test).to eq(3)
       end
     end
@@ -3831,7 +4275,7 @@ RSpec.describe Formula do
       RUBY
 
       allow(described_class).to receive_messages(core_names: [], tap_files: [formula_path])
-      expect(Formulary).not_to receive(:factory).with(formula_path)
+      expect(Formulary).not_to receive(:from_path).with(formula_path)
 
       expect { expect(described_class.all).to eq([]) }
         .to output(%r{Skipping thirdparty/foo because it is not trusted}).to_stderr
@@ -4140,9 +4584,12 @@ RSpec.describe Formula do
       expect(f.common_sandbox_env(mktmpdir)).not_to have_key(:JDK_JAVA_OPTIONS)
     end
 
-    it "does not configure Cargo cooldown before stable support" do
+    it "sets Cargo cooldown for registry dependencies" do
+      expect(f.common_sandbox_env(mktmpdir)[:CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE]).to eq("1 day")
+    end
+
+    it "does not enable unstable Cargo features" do
       expect(f.common_sandbox_env(mktmpdir).keys & [
-        :CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE,
         :CARGO_UNSTABLE_MIN_PUBLISH_AGE,
         :RUSTC_BOOTSTRAP,
       ]).to be_empty

@@ -40,7 +40,17 @@ class DescriptionCacheStore < CacheStore
   def populate_if_empty!
     return unless database.empty?
 
-    Formula.all.each { |formula| update!(formula.full_name, formula.desc) }
+    names = core_names
+    # Core formulae and casks from the API already include their descriptions.
+    unless Homebrew::EnvConfig.no_install_from_api?
+      names = names.select do |name|
+        next true unless (description = api_description(name))
+
+        update!(name, description)
+        false
+      end
+    end
+    update_from_all!(names)
   end
 
   # Use an update report to update a populated {DescriptionCacheStore}.
@@ -52,16 +62,12 @@ class DescriptionCacheStore < CacheStore
     return if database.empty? || report.empty?
 
     renamings = T.cast(report.select_formula_or_cask(:R), T::Array[[String, String]])
-    alterations = T.cast(
-      report.select_formula_or_cask(:A) +
-      report.select_formula_or_cask(:M) +
-      renamings.filter_map(&:last),
-      T::Array[String],
-    )
-    deletions = T.cast(
-      report.select_formula_or_cask(:D) + renamings.filter_map(&:first),
-      T::Array[String],
-    )
+    alterations = report.select_formula_or_cask(:A) +
+                  report.select_formula_or_cask(:M) +
+                  renamings.filter_map(&:last)
+    alterations = T.cast(alterations, T::Array[String])
+    deletions = report.select_formula_or_cask(:D) + renamings.filter_map(&:first)
+    deletions = T.cast(deletions, T::Array[String])
 
     update_from_formula_names!(alterations)
     delete_from_formula_names!(deletions)
@@ -115,5 +121,16 @@ class DescriptionCacheStore < CacheStore
 
   sig { overridable.returns(Symbol) }
   def trust_type = :formula
+
+  sig { overridable.returns(T::Array[String]) }
+  def core_names = Formula.core_names
+
+  sig { overridable.params(name: String).returns(T.nilable(T.any(String, T::Array[T.nilable(String)]))) }
+  def api_description(name) = Homebrew::API::Internal.formula_hash(name)&.fetch("desc", nil)
+
+  sig { overridable.params(core_names: T::Array[String]).void }
+  def update_from_all!(core_names)
+    Formula.all(core_names:).each { |formula| update!(formula.full_name, formula.desc) }
+  end
 end
 require "description_cache_store/cask_description_cache_store"

@@ -16,6 +16,28 @@ RSpec.describe GitHub::API do
     end
   end
 
+  describe "::keychain_username_password" do
+    it "skips the credential helper when the keychain is unavailable" do
+      allow(described_class).to receive(:keychain_available?).and_return(false)
+      allow(described_class).to receive(:system_command).and_raise(Errno::EPIPE)
+
+      expect(described_class.keychain_username_password).to be_nil
+    end
+
+    it "returns a GitHub token when the keychain is available" do
+      token = "a" * 40
+      allow(described_class).to receive(:keychain_available?).and_return(true)
+      allow(described_class).to receive(:system_command).with(
+        "git", args: ["credential-osxkeychain", "get"],
+        input: ["protocol=https\n", "host=github.com\n"], print_stderr: false
+      ).and_return(instance_double(SystemCommand::Result,
+                                   to_a: ["username=test\npassword=#{token}\n", "",
+                                          instance_double(Process::Status, success?: true)]))
+
+      expect(described_class.keychain_username_password).to eq(token)
+    end
+  end
+
   it "optionally returns response headers for cursor pagination" do
     allow(described_class).to receive(:credentials).and_return(nil)
     allow(Utils::Curl).to receive(:curl_output) do |*args, **|
@@ -27,6 +49,22 @@ RSpec.describe GitHub::API do
 
     expect(described_class.open_rest("https://api.github.com/example", return_headers: true))
       .to match([[], include('Link: <https://api.github.com/next>; rel="next"')])
+  end
+
+  it "recognises secondary limits and honours Retry-After on primary limits" do
+    allow(Time).to receive(:now).and_return(Time.at(1000))
+    limits = [
+      ["403", "retry-after: 120\r\n", "You have exceeded a secondary rate limit."],
+      ["403", "", "You have exceeded a secondary rate limit."],
+      ["429", "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1120\r\n" \
+              "x-ratelimit-resource: core\r\nx-ratelimit-limit: 5000\r\nretry-after: 180\r\n", "Rate limit exceeded"],
+    ].map do |status, headers, message|
+      described_class.raise_error({ message: }.to_json, "", status, headers, [])
+    rescue GitHub::API::RateLimitExceededError => e
+      e.reset
+    end
+
+    expect(limits).to eq([1120, 1060, 1180])
   end
 
   describe "::sleep_for_rate_limit" do

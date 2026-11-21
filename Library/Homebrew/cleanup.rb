@@ -80,8 +80,11 @@ module Homebrew
         pathname.mtime < days_ago && pathname.ctime < days_ago
       end
 
-      sig { params(entry: { path: Pathname, type: T.nilable(Symbol) }, scrub: T::Boolean).returns(T::Boolean) }
-      def stale?(entry, scrub: false)
+      sig {
+        params(entry: { path: Pathname, type: T.nilable(Symbol) }, scrub: T::Boolean, warned: T::Set[String])
+          .returns(T::Boolean)
+      }
+      def stale?(entry, scrub: false, warned: Set.new)
         pathname = entry[:path]
         return false unless resolved_path(pathname).file?
 
@@ -97,6 +100,9 @@ module Homebrew
         else
           stale_formula?(pathname, scrub)
         end
+      rescue Homebrew::UntrustedTapError => e
+        opoo e.message if warned.add?(e.message)
+        false
       end
 
       sig { params(pathname: Pathname, cask: Cask::Cask, name: String).returns(T::Boolean) }
@@ -183,9 +189,6 @@ module Homebrew
 
         formula = begin
           Formulary.from_rack(HOMEBREW_CELLAR/formula_name, from_cache: true)
-        rescue Homebrew::UntrustedTapError
-          opoo "Skipping #{formula_name}: tap formula is not trusted"
-          nil
         rescue FormulaUnavailableError, TapFormulaAmbiguityError
           nil
         end
@@ -196,9 +199,6 @@ module Homebrew
 
           formula = begin
             Formulary.from_rack(HOMEBREW_CELLAR/formula_name, from_cache: true)
-          rescue Homebrew::UntrustedTapError
-            opoo "Skipping #{formula_name}: tap formula is not trusted"
-            nil
           rescue FormulaUnavailableError, TapFormulaAmbiguityError
             nil
           end
@@ -296,10 +296,12 @@ module Homebrew
       @dry_run = dry_run
       @scrub = scrub
       @prune = T.let(days.present?, T::Boolean)
-      @days = T.let(days || Homebrew::EnvConfig.cleanup_max_age_days.to_i, Integer)
+      days ||= Homebrew::EnvConfig.cleanup_max_age_days.to_i
+      @days = T.let(days, Integer)
       @cache = cache
       @output = output
       @cleaned_up_paths = T.let(Set.new, T::Set[Pathname])
+      @warned_untrusted = T.let(Set.new, T::Set[String])
       @formula_cache_paths = T.let(nil, T.nilable(T::Hash[String, T::Array[Pathname]]))
     end
 
@@ -372,7 +374,7 @@ module Homebrew
 
       formulae = install_cleanup_formulae(formulae).uniq(&:full_name)
       casks = casks.uniq(&:full_name)
-      packages = T.let(formulae + casks, T::Array[T.any(Formula, Cask::Cask)])
+      packages = formulae + casks
       return if packages.empty?
 
       output = InstallCleanupOutput.new($stdout, oh1_title("Cleanup"))
@@ -778,7 +780,9 @@ module Homebrew
         end
 
         # If we've specified --prune don't do the (expensive) .stale? check.
-        cleanup_path(path) { path.unlink } if !prune? && self.class.stale?(entry, scrub: scrub?)
+        next if prune?
+
+        cleanup_path(path) { path.unlink } if self.class.stale?(entry, scrub: scrub?, warned: @warned_untrusted)
       end
 
       cleanup_legacy_cask_downloads(Cask::Caskroom.casks) if full_cache_cleanup
@@ -922,7 +926,8 @@ module Homebrew
     def rm_ds_store(dirs = nil)
       return if dry_run?
 
-      dirs ||= Keg.must_exist_directories + [
+      dirs ||= Keg.prefix_subdirectories + [
+        HOMEBREW_CELLAR,
         HOMEBREW_PREFIX/"Caskroom",
       ]
       dirs.select(&:directory?)
@@ -992,7 +997,8 @@ module Homebrew
       dirs = []
       children_count = {}
 
-      Keg.must_exist_subdirectories.each do |dir|
+      prefix_subdirectories = Keg.prefix_subdirectories
+      prefix_subdirectories.each do |dir|
         next unless dir.directory?
 
         dir.find do |path|
@@ -1010,7 +1016,7 @@ module Homebrew
                 path.unlink
               end
             end
-          elsif path.directory? && Keg.must_exist_subdirectories.exclude?(path)
+          elsif path.directory? && prefix_subdirectories.exclude?(path)
             dirs << path
             children_count[path] = path.children.length if dry_run?
           end
@@ -1050,8 +1056,14 @@ module Homebrew
       puts "from #{HOMEBREW_PREFIX}"
     end
 
-    sig { params(dry_run: T::Boolean).void }
-    def self.autoremove(dry_run: false)
+    sig {
+      params(
+        dry_run:       T::Boolean,
+        removed_kegs:  T::Array[Keg],
+        removed_casks: T::Array[Cask::Cask],
+      ).void
+    }
+    def self.autoremove(dry_run: false, removed_kegs: [], removed_casks: [])
       require "utils/autoremove"
       require "cask/caskroom"
 
@@ -1059,20 +1071,34 @@ module Homebrew
       # the cache of installed formulae may no longer be valid.
       Formula.clear_cache unless dry_run
 
-      formulae = Formula.installed
+      installed_formulae = Formula.installed
+      unless removed_kegs.empty?
+        installed_formulae = installed_formulae.reject do |formula|
+          formula.installed_kegs.all? { |keg| removed_kegs.include?(keg) }
+        end
+      end
+
+      formulae = installed_formulae
       # Remove formulae listed in HOMEBREW_NO_CLEANUP_FORMULAE and their dependencies.
       if Homebrew::EnvConfig.no_cleanup_formulae.present?
         formulae -= formulae.select { skip_clean_formula?(it) }
                             .flat_map { |f| [f, *f.installed_runtime_formula_dependencies] }
       end
       casks = Cask::Caskroom.casks
+      if removed_casks.present?
+        casks = casks.reject do |cask|
+          removed_casks.any? { |removed_cask| removed_cask.token == cask.token }
+        end
+      end
 
       removable_formulae = Utils::Autoremove.removable_formulae(formulae, casks)
       if (candidate_kegs = removable_formulae.filter_map(&:any_installed_keg).presence) &&
-         (required_kegs, = InstalledDependents.find_some_installed_dependents(candidate_kegs)) &&
-         (required_names = Set.new(required_kegs.map(&:name)).presence)
-        removable_formulae.reject! { |formula| required_names.include?(formula.name) }
+         (required_kegs, = InstalledDependents.find_some_installed_dependents(candidate_kegs,
+                                                                              casks:    removed_casks,
+                                                                              formulae: installed_formulae))
+        removable_formulae.reject! { |formula| required_kegs.include?(formula.any_installed_keg) }
       end
+      removable_formulae = Utils::Autoremove.formulae_safe_to_remove(removable_formulae, installed_formulae)
 
       return if removable_formulae.blank?
 

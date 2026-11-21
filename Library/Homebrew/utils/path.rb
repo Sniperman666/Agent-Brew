@@ -4,10 +4,13 @@
 require "system_command"
 
 require "utils"
+require "utils/output"
 
 module Utils
   # Helpers for Homebrew path handling and package path validation.
   module Path
+    extend Utils::Output::Mixin
+
     @install_info_executable = T.let(nil, T.nilable(String))
 
     # Path helpers available as private methods when this module is included.
@@ -121,7 +124,7 @@ module Utils
           common = 0
           common += 1 while common < path_names.length && path_names[common] == base_names[common]
           names = Array.new(base_names.length - common, "..") + path_names.drop(common)
-          return Pathname(names.empty? ? "." : File.join(*names))
+          return Pathname(names.empty? ? "." : File.join(names))
         end
 
         path.relative_path_from(base)
@@ -262,55 +265,50 @@ module Utils
       { "PATH" => formula_opt_bin_path(formula_name, *paths).to_s }
     end
 
-    sig { params(path: Pathname, package_type: Symbol).returns(T::Boolean) }
-    def self.loadable_package_path?(path, package_type)
-      return true unless Homebrew::EnvConfig.forbid_packages_from_paths?
+    T::Sig::WithoutRuntime.sig { params(_path: Pathname, _package_type: Symbol).returns(T::Boolean) }
+    def self.loadable_package_path?(_path, _package_type)
+      odeprecated "Utils::Path.loadable_package_path?", "explicit internal Formulary/CaskLoader.from_path calls"
+      false
+    end
 
-      path_realpath = path.realpath.to_s
-      path_string = path.to_s
-
-      allowed_paths = [trusted_package_root("#{HOMEBREW_LIBRARY}/Taps/")]
-      allowed_paths << if package_type == :formula
-        trusted_package_root(HOMEBREW_CELLAR)
+    # Accept bare package names or user/tap/name references, never filesystem paths.
+    T::Sig::WithoutRuntime.sig { params(name: T.anything).returns(T::Boolean) }
+    def self.valid_package_name?(name)
+      case name
+      when String
+        name.match?(HOMEBREW_PACKAGE_REFERENCE_REGEX) &&
+          !name.split("/").intersect?(Utils::INVALID_PATH_COMPONENTS)
       else
-        trusted_package_root(Cask::Caskroom.path)
-      end
-
-      # Casks can also be loaded from local JSON files, not just Ruby.
-      package_extnames = (package_type == :cask) ? %w[.rb .json] : %w[.rb]
-      return true if package_extnames.none? { |ext| path_realpath.end_with?(ext) || path_string.end_with?(ext) }
-
-      # Compare path ancestry, not string prefixes, so `..` can't escape a trusted root.
-      return true if allowed_paths.any? { |root| child_of?(root, path_realpath) }
-      return true if allowed_paths.any? { |root| child_of?(root, path) }
-
-      # Looks like a local path, Ruby file and not a tap.
-      if path_string.include?("./") || path_string.end_with?(".rb") || path_string.count("/") != 2
-        package_type_plural = Utils.pluralize(package_type.to_s, 2)
-        path_realpath_if_different = " (#{path_realpath})" if path_realpath != path_string
-        create_flag = " --cask" if package_type == :cask
-
-        raise <<~WARNING
-          Homebrew requires #{package_type_plural} to be in a tap, rejecting:
-            #{path_string}#{path_realpath_if_different}
-
-          To create a tap, run e.g.
-            brew tap-new <user|org>/<repository>
-          To create a #{package_type} in a tap run e.g.
-            brew create#{create_flag} <url> --tap=<user|org>/<repository>
-        WARNING
-      else
-        # Looks like a tap, let's quietly reject but not error.
-        path_string.count("/") != 2
+        false
       end
     end
 
-    sig { params(path: T.any(Pathname, String)).returns(String) }
-    def self.trusted_package_root(path)
-      Pathname(path).realpath.to_s
-    rescue Errno::ENOENT, Errno::EACCES, Errno::ENOTDIR
-      Pathname(path).expand_path.to_s
+    # Resolve an audited source path to its registered tap file, including symlinked checkouts.
+    # @api private
+    sig { params(path: Pathname, package_type: Symbol).returns(T.nilable(Pathname)) }
+    def self.tap_package_path(path, package_type)
+      return unless path.file?
+
+      require "api/env"
+
+      path = path.expand_path
+      tap = Tap.from_path(path)
+      unless tap
+        path = path.realpath
+        tap = Tap.installed.find do |installed_tap|
+          installed_tap.path.directory? && path.to_s.start_with?("#{installed_tap.path.realpath}/")
+        end
+        return unless tap
+      end
+
+      files = Homebrew::API.with_no_api_env do
+        (package_type == :formula) ? tap.formula_files : tap.cask_files
+      end
+      # Tap caches file lists sorted by full path.
+      return path if files.bsearch { |file| file.to_s >= path.to_s } == path
+
+      candidate = tap.path/path.realpath.relative_path_from(tap.path.realpath)
+      candidate if files.bsearch { |file| file.to_s >= candidate.to_s } == candidate
     end
-    private_class_method :trusted_package_root
   end
 end

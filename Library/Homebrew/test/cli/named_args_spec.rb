@@ -64,7 +64,59 @@ RSpec.describe Homebrew::CLI::NamedArgs do
   end
 
   describe "#to_formulae_and_casks" do
-    it "returns formulae and casks", :needs_macos do
+    context "when only installed cask metadata remains", :no_api do
+      let(:installed_caskfile) do
+        Cask::Caskroom.path/"removed-cask/.metadata/1.0/20250101000000.000/Casks/removed-cask.rb"
+      end
+
+      before do
+        installed_caskfile.dirname.mkpath
+        installed_caskfile.write 'cask "removed-cask" do version "1.0" end'
+      end
+
+      test_each([:latest_kegs, :default_kegs, :kegs, :resolve, :resolve_cask]) do |method|
+        it "resolves installed casks with #{method}" do
+          expect(described_class.new("removed-cask").to_formulae_and_casks(only: :cask, method:).first)
+            .to have_attributes(token: "removed-cask", sourcefile_path: installed_caskfile)
+        end
+      end
+
+      it "checks the receipt's tap before evaluating installed Ruby", :trust_store do
+        ENV["HOMEBREW_REQUIRE_TAP_TRUST"] = "1"
+        installed_caskfile.write 'raise "untrusted metadata evaluated"'
+        receipt = Cask::Caskroom.path/"removed-cask/.metadata"/AbstractTab::FILENAME
+        receipt.write({ source: { tap: "user/removed" } }.to_json)
+
+        expect do
+          described_class.new("user/removed/removed-cask")
+                         .to_formulae_and_casks(only: :cask, method: :resolve_cask)
+        end.to raise_error(Homebrew::UntrustedTapError)
+      end
+
+      it "keeps ordinary name lookup independent of installed metadata" do
+        expect { described_class.new("removed-cask").to_casks }.to raise_error(Cask::CaskUnavailableError)
+      end
+    end
+
+    it "resolves untrusted installed JSON without loading missing artifacts from its tap", :trust_store do
+      tap = Tap.fetch("thirdparty", "untrusted")
+      cask_file = tap.cask_dir/"test-cask.rb"
+      cask_file.dirname.mkpath
+      cask_file.write 'raise "untrusted cask evaluated"'
+      installed_caskfile = Cask::Caskroom.path/"test-cask/.metadata/1.0/20250101000000.000/Casks/test-cask.json"
+      installed_caskfile.dirname.mkpath
+      installed_caskfile.write("{}")
+      receipt = Cask::Caskroom.path/"test-cask/.metadata"/AbstractTab::FILENAME
+      receipt.write({ source: { tap: tap.name } }.to_json)
+
+      expect(described_class.new("thirdparty/untrusted/test-cask")
+                            .to_formulae_and_casks(only: :cask, method: :kegs))
+        .to contain_exactly(have_attributes(token: "test-cask", tap:, sourcefile_path: installed_caskfile))
+    ensure
+      FileUtils.rm_rf HOMEBREW_TAP_DIRECTORY/"thirdparty"
+    end
+
+    it "returns formulae and casks" do
       stub_formula_loader foo, call_original: true
       stub_cask_loader baz, call_original: true
 
@@ -144,7 +196,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       end.to raise_error(FormulaOrCaskUnavailableError)
     end
 
-    it "returns formula when formula is present and cask is unreadable", :needs_macos do
+    it "returns formula when formula is present and cask is unreadable" do
       stub_formula_loader foo
       setup_unredable_cask "foo"
 
@@ -154,7 +206,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       end.to output(/Failed to load cask: foo/).to_stderr
     end
 
-    it "returns cask when formula is unreadable and cask is present", :needs_macos do
+    it "returns cask when formula is unreadable and cask is present" do
       setup_unredable_formula "foo"
       stub_cask_loader foo_cask
 
@@ -164,7 +216,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       end.to output(/Failed to load formula: foo/).to_stderr
     end
 
-    it "raises an error when formula is absent and cask is unreadable", :needs_macos do
+    it "raises an error when formula is absent and cask is unreadable" do
       setup_unredable_cask "foo"
 
       expect { described_class.new("foo").to_formulae_and_casks }.to raise_error(Cask::CaskUnreadableError)
@@ -186,7 +238,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
   end
 
   describe "#to_resolved_formulae_to_casks" do
-    it "returns resolved formulae, as well as casks", :needs_macos do
+    it "returns resolved formulae, as well as casks" do
       allow(Formulary).to receive(:resolve).and_call_original
       allow(Formulary).to receive(:resolve).with("foo", any_args).and_return foo
       stub_cask_loader baz, call_original: true
@@ -304,7 +356,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       (HOMEBREW_CELLAR/"foo/1.0").mkpath
     end
 
-    it "returns kegs, as well as casks", :needs_macos do
+    it "returns kegs, as well as casks" do
       stub_cask_loader baz, call_original: true
 
       kegs, casks = described_class.new("foo", "baz").to_kegs_to_casks
@@ -335,7 +387,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
       allow(Cask::CaskLoader).to receive(:path).and_call_original
     end
 
-    it "returns taps, cask formula and existing paths", :needs_macos do
+    it "returns taps, cask formula and existing paths" do
       expect(Formulary).to receive(:path).with("foo").and_return(formula_path)
       expect(Cask::CaskLoader).to receive(:path).with("baz").and_return(cask_path)
 
@@ -343,7 +395,7 @@ RSpec.describe Homebrew::CLI::NamedArgs do
         .to eq [Tap.fetch("homebrew/core").path, formula_path, cask_path, existing_path]
     end
 
-    it "returns both cask and formula paths if they exist", :needs_macos do
+    it "returns both cask and formula paths if they exist" do
       expect(Formulary).to receive(:path).with("foo").and_return(formula_path)
       expect(Cask::CaskLoader).to receive(:path).with("baz").and_return(cask_path)
 

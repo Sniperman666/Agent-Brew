@@ -41,15 +41,13 @@ module RuboCop
               problem "`keg_only` reason should not include `$HOMEBREW_PREFIX` " \
                       "as it creates confusing `brew info` output."
             end
-          end
 
-          # processed_source.ast is passed instead of body_node because `require` would be outside body_node
-          find_method_with_args(processed_source.ast, :require, "language/go") do
-            problem '`require "language/go"` is no longer necessary or correct'
-          end
+            find_every_method_call_by_name(node, :env).each do |env|
+              next if env.receiver && !env.receiver.self_type?
+              next if env.each_ancestor(:class, :module).first != node
 
-          find_instance_method_call(body_node, "Formula", :factory) do
-            problem "`Formula.factory(name)` is deprecated in favour of `Formula[name]`"
+              add_offense(env, message: "Do not use `env` in homebrew/core formulae.")
+            end
           end
 
           find_method_with_args(body_node, :revision, 0) do
@@ -74,13 +72,6 @@ module RuboCop
 
               problem 'Use `"cargo", "install", *std_cargo_args`'
             end
-          end
-
-          find_method_with_args(body_node, :system, "dep", "ensure") do |d|
-            next if parameters_passed?(d, [/vendor-only/])
-            next if @formula_name == "goose" # needed in 2.3.0
-
-            problem 'Use `"dep", "ensure", "-vendor-only"`'
           end
 
           find_every_method_call_by_name(body_node, :system).each do |m|
@@ -135,10 +126,6 @@ module RuboCop
         def audit_formula(formula_nodes)
           return if (body_node = formula_nodes.body_node).nil?
 
-          find_method_with_args(body_node, :env, :userpaths) do
-            problem "`env :userpaths` in homebrew/core formulae is deprecated"
-          end
-
           share_path_starts_with(body_node, formula_name) do |share_node|
             offending_node(share_node)
             problem "Use `pkgshare` instead of `share/\"#{@formula_name}\"`"
@@ -157,12 +144,6 @@ module RuboCop
             problem "Use `bin/\"#{cmd}\"` instead of `\"\#{bin}/#{cmd}\"`" do |corrector|
               corrector.replace(bin_node.loc.expression, "bin/\"#{cmd}\"")
             end
-          end
-
-          return if formula_tap != "homebrew-core"
-
-          find_method_with_args(body_node, :env, :std) do
-            problem "`env :std` in homebrew/core formulae is deprecated"
           end
         end
 

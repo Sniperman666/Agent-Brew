@@ -15,9 +15,49 @@ RSpec.describe Cask::Installer, :cask do
     end
   end
 
+  describe "#check_deprecate_disable" do
+    test_each([[:deprecate!, :disable!], [:disable!, :deprecate!]]) do |first, second|
+      context "with #{first} before #{second}" do
+        let(:installer) do
+          cask = Cask::Cask.new("scheduled") do
+            stanzas = {
+              deprecate!: { date: "2020-01-01", because: :unmaintained, replacement_formula: "foo" },
+              disable!:   { date: "2021-01-01", because: :discontinued, replacement_cask: "bar" },
+            }
+            [first, second].each { |stanza| public_send(stanza, **stanzas.fetch(stanza)) }
+          end
+          described_class.new(cask)
+        end
+
+        it "allows installation silently before the deprecation date" do
+          allow(Date).to receive(:today).and_return(Date.new(2019, 12, 31))
+          expect { installer.check_deprecate_disable }.not_to output.to_stderr
+        end
+
+        it "warns with the deprecation reason and replacement on the deprecation date" do
+          allow(Date).to receive(:today).and_return(Date.new(2020, 1, 1))
+          expect { installer.check_deprecate_disable }.to output(<<~EOS).to_stderr
+            Warning: scheduled has been deprecated because it is not maintained upstream! It will be disabled on 2021-01-01.
+            Replacement:
+              brew install --formula foo
+          EOS
+        end
+
+        it "refuses installation with the disable reason and replacement on the disable date" do
+          allow(Date).to receive(:today).and_return(Date.new(2021, 1, 1))
+          expect { installer.check_deprecate_disable }.to raise_error(Cask::CaskCannotBeInstalledError, <<~EOS)
+            disabled because it is discontinued upstream! It was disabled on 2021-01-01.
+            Replacement:
+              brew install --cask bar
+          EOS
+        end
+      end
+    end
+  end
+
   describe "#extract_primary_container" do
     it "respects the installer's download integrity setting" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       installer = described_class.new(cask, verify_download_integrity: false)
       download = instance_double(Cask::Download)
       downloaded_path = Pathname("/path/to/downloaded/cask")
@@ -36,7 +76,7 @@ RSpec.describe Cask::Installer, :cask do
 
   describe "#save_caskfile" do
     it "stores casks loaded from Ruby source as JSON metadata" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
 
       described_class.new(cask).save_caskfile
       Cask::Tab.create(cask).write
@@ -72,7 +112,7 @@ RSpec.describe Cask::Installer, :cask do
     it "strips legacy install flight blocks and records empty artifacts in JSON metadata" do
       ENV["HOMEBREW_DEVELOPER"] = nil
       Homebrew.raise_deprecation_exceptions = false
-      cask = Cask::CaskLoader.load(cask_path("many-artifacts"))
+      cask = Cask::CaskLoader.from_path(cask_path("many-artifacts"))
       cask.artifacts.keep_if do |artifact|
         artifact.respond_to?(:directives) &&
           artifact.directives.keys.intersect?([:preflight, :postflight])
@@ -84,7 +124,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "stores intentional empty artifacts in JSON metadata" do
-      cask = Cask::CaskLoader.load(cask_path("stage-only"))
+      cask = Cask::CaskLoader.from_path(cask_path("stage-only"))
 
       described_class.new(cask).save_caskfile
 
@@ -94,7 +134,7 @@ RSpec.describe Cask::Installer, :cask do
     it "stores legacy uninstall flight block casks as Ruby metadata" do
       ENV["HOMEBREW_DEVELOPER"] = nil
       Homebrew.raise_deprecation_exceptions = false
-      cask = Cask::CaskLoader.load(cask_path("many-artifacts"))
+      cask = Cask::CaskLoader.from_path(cask_path("many-artifacts"))
 
       described_class.new(cask).save_caskfile
 
@@ -140,9 +180,20 @@ RSpec.describe Cask::Installer, :cask do
     end
   end
 
+  describe "#uninstall" do
+    it "does not uninstall artifacts during a dry run" do
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
+      installer = described_class.new(cask)
+
+      expect(installer).not_to receive(:uninstall_artifacts)
+      expect { installer.uninstall(dry_run: true) }
+        .to output("Would uninstall Cask local-caffeine\n").to_stdout
+    end
+  end
+
   describe "#prelude", :needs_macos do
     it "resolves the system languages before any other cask work" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       installer = described_class.new(caffeine)
 
       call_order = []
@@ -161,7 +212,7 @@ RSpec.describe Cask::Installer, :cask do
 
   describe "install" do
     it "resolves the system languages before installing artifacts", :needs_macos do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
 
       call_order = []
       allow(MacOS).to receive(:languages) do
@@ -177,7 +228,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "downloads and installs a nice fresh Cask" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
 
       described_class.new(caffeine).install
 
@@ -186,7 +237,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works with HFS+ dmg-based Casks" do
-      asset = Cask::CaskLoader.load(cask_path("container-dmg"))
+      asset = Cask::CaskLoader.from_path(cask_path("container-dmg"))
       stub_dmg_extraction { |path| FileUtils.touch path/"container" }
 
       described_class.new(asset).install
@@ -196,7 +247,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works with tar-gz-based Casks" do
-      asset = Cask::CaskLoader.load(cask_path("container-tar-gz"))
+      asset = Cask::CaskLoader.from_path(cask_path("container-tar-gz"))
 
       described_class.new(asset).install
 
@@ -205,9 +256,11 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works with xar-based Casks" do
+      skip "xar is not installed." unless which("xar")
+
       ENV["HOMEBREW_DEVELOPER"] = nil
       Homebrew.raise_deprecation_exceptions = false
-      asset = Cask::CaskLoader.load(cask_path("container-xar"))
+      asset = Cask::CaskLoader.from_path(cask_path("container-xar"))
 
       described_class.new(asset).install
 
@@ -216,7 +269,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works with pure bzip2-based Casks" do
-      asset = Cask::CaskLoader.load(cask_path("container-bzip2"))
+      asset = Cask::CaskLoader.from_path(cask_path("container-bzip2"))
       # The bzip2 container depends on the `bzip2` formula via its unpack
       # strategy. Exercise dependency resolution without pouring a real
       # bottle (and flaking on its GitHub Packages manifest).
@@ -232,7 +285,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works with pure gzip-based Casks" do
-      asset = Cask::CaskLoader.load(cask_path("container-gzip"))
+      asset = Cask::CaskLoader.from_path(cask_path("container-gzip"))
 
       described_class.new(asset).install
 
@@ -241,21 +294,21 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "blows up on a bad checksum" do
-      bad_checksum = Cask::CaskLoader.load(cask_path("bad-checksum"))
+      bad_checksum = Cask::CaskLoader.from_path(cask_path("bad-checksum"))
       expect do
         described_class.new(bad_checksum).install
       end.to raise_error(ChecksumMismatchError)
     end
 
     it "blows up on a missing checksum" do
-      missing_checksum = Cask::CaskLoader.load(cask_path("missing-checksum"))
+      missing_checksum = Cask::CaskLoader.from_path(cask_path("missing-checksum"))
       expect do
         described_class.new(missing_checksum).install
       end.to output(/Cannot verify integrity/).to_stderr
     end
 
     it "installs fine if sha256 :no_check is used" do
-      no_checksum = Cask::CaskLoader.load(cask_path("no-checksum"))
+      no_checksum = Cask::CaskLoader.from_path(cask_path("no-checksum"))
 
       described_class.new(no_checksum).install
 
@@ -263,20 +316,20 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "fails to install if sha256 :no_check is used with --require-sha" do
-      no_checksum = Cask::CaskLoader.load(cask_path("no-checksum"))
+      no_checksum = Cask::CaskLoader.from_path(cask_path("no-checksum"))
       expect do
         described_class.new(no_checksum, require_sha: true).install
       end.to raise_error(/--require-sha/)
     end
 
-    it "names the cask when Linux is required" do
+    it "names the cask when Linux is required", :needs_macos do
       linux_cask = Cask::CaskLoader.load("with-depends-on-linux-bare")
       expect do
         described_class.new(linux_cask).check_stanza_os_requirements
       end.to raise_error(Cask::CaskError, "with-depends-on-linux-bare: This cask requires Linux.")
     end
 
-    it "names the cask when the macOS requirement is not satisfied" do
+    it "names the cask when the macOS requirement is not satisfied", :needs_macos do
       macos_cask = Cask::CaskLoader.load("with-depends-on-macos-failure")
       allow(macos_cask.depends_on.maximum_macos).to receive(:satisfied?).and_return(false)
       expect do
@@ -295,27 +348,33 @@ RSpec.describe Cask::Installer, :cask do
       end.to raise_error(Cask::CaskError, /\Awith-depends-on-arch: This cask depends on hardware architecture/)
     end
 
-    it "names the cask when it has nothing to install on this system" do
-      no_artifacts_cask = Cask::Cask.new("with-no-artifacts", loaded_from_api: true) do
-        version "1.0"
-        sha256 :no_check
-        url "https://brew.sh/x.zip"
+    test_each([[:macos, "macOS"], [:linux, "Linux"]]) do |os, os_name|
+      it "names the cask when it has nothing to install on #{os}" do
+        Homebrew::SimulateSystem.os = os
+        no_artifacts_cask = Cask::Cask.new("with-no-artifacts", loaded_from_api: true) do
+          version "1.0"
+          sha256 :no_check
+          url "https://brew.sh/x.zip"
+        end
+        expect do
+          described_class.new(no_artifacts_cask).check_supported_system
+        end.to raise_error(Cask::CaskError,
+                           "with-no-artifacts: This cask is not available on #{os_name}.")
       end
-      expect do
-        described_class.new(no_artifacts_cask).check_supported_system
-      end.to raise_error(Cask::CaskError, "with-no-artifacts: This cask is not available on macOS.")
-    end
 
-    it "treats uninstall-only artifacts as nothing to install" do
-      zap_only_cask = Cask::Cask.new("with-zap-only", loaded_from_api: true) do
-        version "1.0"
-        sha256 :no_check
-        url "https://brew.sh/x.zip"
-        zap trash: "~/Library/Caches/brew-test"
+      it "treats uninstall-only artifacts as nothing to install on #{os}" do
+        Homebrew::SimulateSystem.os = os
+        zap_only_cask = Cask::Cask.new("with-zap-only", loaded_from_api: true) do
+          version "1.0"
+          sha256 :no_check
+          url "https://brew.sh/x.zip"
+          zap trash: "~/Library/Caches/brew-test"
+        end
+        expect do
+          described_class.new(zap_only_cask).check_supported_system
+        end.to raise_error(Cask::CaskError,
+                           "with-zap-only: This cask is not available on #{os_name}.")
       end
-      expect do
-        described_class.new(zap_only_cask).check_supported_system
-      end.to raise_error(Cask::CaskError, "with-zap-only: This cask is not available on macOS.")
     end
 
     it "does not treat stage_only casks as having nothing to install" do
@@ -331,7 +390,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "rejects sha256 :no_check with explicit --require-sha and --force" do
-      no_checksum = Cask::CaskLoader.load(cask_path("no-checksum"))
+      no_checksum = Cask::CaskLoader.from_path(cask_path("no-checksum"))
 
       expect do
         described_class.new(no_checksum, require_sha: true, force: true).install
@@ -339,7 +398,9 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "records caveats without printing them inline" do
-      with_caveats = Cask::CaskLoader.load(cask_path("with-caveats"))
+      with_caveats = Cask::CaskLoader.from_path(cask_path("with-caveats"))
+      allow(with_caveats).to receive(:supports_linux?).and_return(true)
+      allow(with_caveats.depends_on.macos).to receive(:satisfied?).and_return(true)
 
       expect(Homebrew.messages).to receive(:record_caveats)
         .with(with_caveats.token, with_caveats.caveats)
@@ -353,7 +414,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "prints installer :manual instructions when present" do
-      with_installer_manual = Cask::CaskLoader.load(cask_path("with-installer-manual"))
+      with_installer_manual = Cask::CaskLoader.from_path(cask_path("with-installer-manual"))
 
       expect do
         described_class.new(with_installer_manual).install
@@ -371,7 +432,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "does not extract __MACOSX directories from zips" do
-      with_macosx_dir = Cask::CaskLoader.load(cask_path("with-macosx-dir"))
+      with_macosx_dir = Cask::CaskLoader.from_path(cask_path("with-macosx-dir"))
 
       described_class.new(with_macosx_dir).install
 
@@ -379,7 +440,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "allows already-installed Casks which auto-update to be installed if force is provided" do
-      with_auto_updates = Cask::CaskLoader.load(cask_path("auto-updates"))
+      with_auto_updates = Cask::CaskLoader.from_path(cask_path("auto-updates"))
 
       expect(with_auto_updates).not_to be_installed
 
@@ -391,7 +452,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "allows already-installed Casks to be installed if force is provided" do
-      transmission = Cask::CaskLoader.load(cask_path("local-transmission-zip"))
+      transmission = Cask::CaskLoader.from_path(cask_path("local-transmission-zip"))
 
       expect(transmission).not_to be_installed
 
@@ -402,8 +463,8 @@ RSpec.describe Cask::Installer, :cask do
       end.not_to raise_error
     end
 
-    it "installs a cask from a dmg file" do
-      transmission = Cask::CaskLoader.load(cask_path("local-transmission"))
+    it "installs a cask from a dmg file", :needs_macos do
+      transmission = Cask::CaskLoader.from_path(cask_path("local-transmission"))
       stub_dmg_extraction { |path| (path/"Transmission.app").mkpath }
 
       expect(transmission).not_to be_installed
@@ -414,7 +475,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works naked-pkg-based Casks" do
-      naked_pkg = Cask::CaskLoader.load(cask_path("container-pkg"))
+      naked_pkg = Cask::CaskLoader.from_path(cask_path("container-pkg"))
 
       described_class.new(naked_pkg).install
 
@@ -422,7 +483,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works properly with an overridden container :type" do
-      naked_executable = Cask::CaskLoader.load(cask_path("naked-executable"))
+      naked_executable = Cask::CaskLoader.from_path(cask_path("naked-executable"))
 
       described_class.new(naked_executable).install
 
@@ -430,7 +491,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "works fine with a nested container" do
-      nested_app = Cask::CaskLoader.load(cask_path("nested-app"))
+      nested_app = Cask::CaskLoader.from_path(cask_path("nested-app"))
 
       described_class.new(nested_app).install
 
@@ -438,7 +499,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "generates and finds a timestamped metadata directory for an installed Cask" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
 
       described_class.new(caffeine).install
 
@@ -447,7 +508,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "generates and finds a metadata subdirectory for an installed Cask" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
 
       described_class.new(caffeine).install
 
@@ -457,14 +518,14 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "don't print cask installed message with --quiet option" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       expect do
         described_class.new(caffeine, quiet: true).install
       end.to output(nil).to_stdout
     end
 
     it "does NOT generate LATEST_DOWNLOAD_SHA256 file for installed Cask without version :latest" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
 
       described_class.new(caffeine).install
 
@@ -472,7 +533,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "generates and finds LATEST_DOWNLOAD_SHA256 file for installed Cask with version :latest" do
-      latest_cask = Cask::CaskLoader.load(cask_path("version-latest"))
+      latest_cask = Cask::CaskLoader.from_path(cask_path("version-latest"))
 
       described_class.new(latest_cask).install
 
@@ -480,14 +541,14 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     context "when loaded from the api with unsupported requirements" do
-      let(:cask) { Cask::CaskLoader.load(cask_path("with-depends-on-macos-symbol")) }
+      let(:cask) { Cask::CaskLoader.from_path(cask_path("with-depends-on-macos-symbol")) }
       let(:download_queue) { instance_double(Homebrew::DownloadQueue, enqueue: nil) }
       let(:macos_requirement) { cask.depends_on.macos }
 
       before do
         allow(macos_requirement).to receive(:satisfied?).and_return(false)
         allow(macos_requirement).to receive(:message).with(type: :cask).and_return("macOS is required")
-        allow(cask).to receive(:loaded_from_api?).and_return(true)
+        allow(cask).to receive_messages(loaded_from_api?: true, supports_linux?: true)
       end
 
       it "checks requirements before enqueueing downloads" do
@@ -504,7 +565,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "zap method reinstall cask" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       described_class.new(caffeine).install
 
       expect(caffeine).to be_installed
@@ -516,7 +577,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "zap method runs zap directives alongside uninstall ones, removing files last" do
-      cask = Cask::CaskLoader.load(cask_path("with-uninstall-and-zap"))
+      cask = Cask::CaskLoader.from_path(cask_path("with-uninstall-and-zap"))
       dispatched = []
       allow_any_instance_of(Cask::Artifact::AbstractUninstall)
         .to receive(:dispatch_uninstall_directive) do |artifact, directive, **|
@@ -534,7 +595,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "zap method tolerates an artifact target removed by an uninstall directive" do
-      cask = Cask::CaskLoader.load(cask_path("with-uninstall-delete-app"))
+      cask = Cask::CaskLoader.from_path(cask_path("with-uninstall-delete-app"))
       described_class.new(cask, command: NeverSudoSystemCommand).install
 
       expect { described_class.new(cask, command: NeverSudoSystemCommand).zap }.not_to raise_error
@@ -544,7 +605,7 @@ RSpec.describe Cask::Installer, :cask do
       after { FileUtils.rm_rf rmdir_directory }
 
       it "zap method removes directories emptied by removing artifacts" do
-        cask = Cask::CaskLoader.load(cask_path("with-uninstall-rmdir-app"))
+        cask = Cask::CaskLoader.from_path(cask_path("with-uninstall-rmdir-app"))
         described_class.new(cask).install
 
         described_class.new(cask).zap
@@ -556,7 +617,7 @@ RSpec.describe Cask::Installer, :cask do
 
   describe "#backup" do
     it "does not raise when the staged version directory is already missing" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       installer = described_class.new(caffeine)
       installer.install
 
@@ -574,7 +635,7 @@ RSpec.describe Cask::Installer, :cask do
       after { FileUtils.rm_rf rmdir_directory }
 
       it "removes the directory once the artifact is removed" do
-        cask = Cask::CaskLoader.load(cask_path("with-uninstall-rmdir-app"))
+        cask = Cask::CaskLoader.from_path(cask_path("with-uninstall-rmdir-app"))
         described_class.new(cask).install
 
         described_class.new(cask).uninstall
@@ -585,7 +646,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "fully uninstalls a Cask" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       installer = described_class.new(caffeine)
 
       installer.install
@@ -597,7 +658,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "removes Caskroom symlinks the uninstall broke, whatever name they carry" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       alias_link = Cask::Caskroom.path.join("local-caffeine-renamed")
       unrelated_link = Cask::Caskroom.path.join("alias-of-another-cask")
       installer = described_class.new(caffeine)
@@ -612,7 +673,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "uninstalls all versions if force is set" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       mutated_version = "#{caffeine.version}.1"
 
       described_class.new(caffeine).install
@@ -634,17 +695,17 @@ RSpec.describe Cask::Installer, :cask do
 
   describe "uninstall_existing_cask" do
     it "uninstalls when cask file is outdated" do
-      caffeine = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      caffeine = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       described_class.new(caffeine).install
 
-      expect(Cask::CaskLoader.load(cask_path("local-caffeine"))).to be_installed
+      expect(Cask::CaskLoader.from_path(cask_path("local-caffeine"))).to be_installed
 
       expect(caffeine).to receive(:installed?).once.and_return(true)
       outdate_caskfile = cask_path("invalid/invalid-depends-on-macos-bad-release")
       expect(caffeine).to receive(:installed_caskfile).once.and_return(outdate_caskfile)
       described_class.new(caffeine).uninstall_existing_cask
 
-      expect(Cask::CaskLoader.load(cask_path("local-caffeine"))).not_to be_installed
+      expect(Cask::CaskLoader.from_path(cask_path("local-caffeine"))).not_to be_installed
     end
   end
 
@@ -866,6 +927,8 @@ RSpec.describe Cask::Installer, :cask do
       download_queue = instance_double(Homebrew::DownloadQueue)
       installer = described_class.new(cask, download_queue:)
 
+      allow(cask).to receive(:supports_linux?).and_return(true)
+      allow(cask.depends_on.macos).to receive(:satisfied?).and_return(true)
       allow(Homebrew::API::Internal).to receive(:cask_struct).with("language-api-cask").and_return(cask_struct)
       expect(download_queue).to receive(:enqueue) do |download|
         expect(download.url.to_s).to eq("file://#{TEST_FIXTURE_DIR}/cask/container.tar.gz")
@@ -875,7 +938,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "stages the main cask download outside Caskroom before install" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       download_queue = Homebrew::DownloadQueue.new(pour: true)
       installer = described_class.new(cask, download_queue:, defer_fetch: true)
       queued_staged_path = installer.downloader.staged_path_from_download_queue
@@ -902,7 +965,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "removes the pre-staged download if the install failed before staging" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       download_queue = Homebrew::DownloadQueue.new(pour: true)
       installer = described_class.new(cask, download_queue:, defer_fetch: true)
 
@@ -923,7 +986,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "removes the pre-staged download if restoring the backup also failed" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       download_queue = Homebrew::DownloadQueue.new(pour: true)
       installer = described_class.new(cask, download_queue:, defer_fetch: true)
 
@@ -945,7 +1008,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "reports the original install error if removing the pre-staged download fails" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       installer = described_class.new(cask, defer_fetch: true)
 
       allow(installer).to receive(:satisfy_cask_and_formula_dependencies)
@@ -994,7 +1057,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "does not stage queued downloads with missing unpack dependencies" do
-      cask = Cask::CaskLoader.load(cask_path("container-bzip2"))
+      cask = Cask::CaskLoader.from_path(cask_path("container-bzip2"))
       download_queue = Homebrew::DownloadQueue.new(pour: true)
       installer = described_class.new(cask, download_queue:, defer_fetch: true)
       queued_staged_path = installer.downloader.staged_path_from_download_queue
@@ -1019,7 +1082,7 @@ RSpec.describe Cask::Installer, :cask do
 
   describe "#enqueue_dependency_downloads" do
     it "skips dependency resolution when the cask download failed" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       installer = described_class.new(cask, download_queue: instance_double(Homebrew::DownloadQueue))
       installer.download_failed!
 
@@ -1029,7 +1092,7 @@ RSpec.describe Cask::Installer, :cask do
     end
 
     it "reuses formula dependencies fetched before installation" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       dependency = formula("cask-dependency") do
         T.bind(self, T.class_of(Formula))
         url "https://brew.sh/cask-dependency-1.0.tar.gz"
@@ -1063,7 +1126,7 @@ RSpec.describe Cask::Installer, :cask do
 
   describe "#load_installed_caskfile!" do
     it "uses recovered installed metadata before falling back to the current cask" do
-      cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+      cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
       recovered_cask = Cask::Cask.new(cask.token) do
         version "1.0"
         app "Recovered.app"

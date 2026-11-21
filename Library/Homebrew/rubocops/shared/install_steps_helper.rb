@@ -1,9 +1,13 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "rubocops/shared/install_steps_compatibility"
+
 module RuboCop
   module Cop
     module InstallStepsHelper
+      include InstallStepsCompatibility
+
       OFFICIAL_HOMEBREW_TAP_PATH_REGEX = %r{(?:\A|/)Taps/homebrew/homebrew-[\w-]+/}i
       FILE_PREPARATION_STEP_METHODS =
         [:mkdir, :mkdir_p, :touch, :move, :mv, :move_children, :move_contents, :copy, :remove, :inreplace,
@@ -72,45 +76,43 @@ module RuboCop
       ALLOWED_STEP_ARGUMENT_NODE_TYPES = [:array, :dstr, :hash, :int, :nil, :pair, :regexp, :regopt, :str,
                                           :sym].freeze
 
-      STEP_BLOCK_MSG = T.let(
-        "Steps blocks may only contain install step DSL calls. Prefer canonical calls: " \
-        "#{(ALLOWED_STEP_METHODS - COMPATIBILITY_STEP_METHODS).map { |method| "`#{method}`" }.join(", ")}.".freeze,
-        String,
-      )
+      resolved_step_block_msg = "Steps blocks may only contain install step DSL calls. Prefer canonical calls: " \
+                                "#{(ALLOWED_STEP_METHODS - COMPATIBILITY_STEP_METHODS).map do |method|
+                                  "`#{method}`"
+                                end.join(", ")}."
+      STEP_BLOCK_MSG = T.let(resolved_step_block_msg.freeze, String)
       BREW_RUBY_STEP_MSG = "Install steps must not use `brew ruby` because it enables developer mode."
       LEGACY_STEP_METHOD_MSG = "Use `%<replacement>s` instead of legacy install step `%<method>s`."
       LEGACY_STEP_KEYWORD_MSG = "Use `%<replacement>s:` instead of legacy install step keyword `%<keyword>s:`."
       SIMPLE_STEP_CONVERSION_MSG = "Use `%<steps_block>s` for simple file preparation."
-      REBUILD_ACTION_STEP_LINES = T.let(
-        T.let([
-          [
-            "system Formula[\"glib\"].opt_bin/\"glib-compile-schemas\", " \
-            "HOMEBREW_PREFIX/\"share/glib-2.0/schemas\"",
-            "compile_gsettings_schemas",
-          ],
-          [
-            "system Formula[\"gdk-pixbuf\"].opt_bin/\"gdk-pixbuf-query-loaders\", " \
-            "\"--update-cache\"",
-            "update_gdk_pixbuf_loaders_cache",
-          ],
-          [
-            "system Formula[\"gtk+3\"].opt_bin/\"gtk3-update-icon-cache\", " \
-            "\"-q\", \"-t\", \"-f\", HOMEBREW_PREFIX/\"share/icons/hicolor\"",
-            "update_gtk_icon_cache",
-          ],
-          [
-            "system Formula[\"shared-mime-info\"].opt_bin/\"update-mime-database\", " \
-            "HOMEBREW_PREFIX/\"share/mime\"",
-            "update_mime_database",
-          ],
-          [
-            "system Formula[\"desktop-file-utils\"].opt_bin/\"update-desktop-database\", " \
-            "HOMEBREW_PREFIX/\"share/applications\"",
-            "update_desktop_database",
-          ],
-        ], T::Array[[String, String]]).to_h.freeze,
-        T::Hash[String, String],
-      )
+      rebuild_action_step_lines = T.let([
+        [
+          "system Formula[\"glib\"].opt_bin/\"glib-compile-schemas\", " \
+          "HOMEBREW_PREFIX/\"share/glib-2.0/schemas\"",
+          "compile_gsettings_schemas",
+        ],
+        [
+          "system Formula[\"gdk-pixbuf\"].opt_bin/\"gdk-pixbuf-query-loaders\", " \
+          "\"--update-cache\"",
+          "update_gdk_pixbuf_loaders_cache",
+        ],
+        [
+          "system Formula[\"gtk+3\"].opt_bin/\"gtk3-update-icon-cache\", " \
+          "\"-q\", \"-t\", \"-f\", HOMEBREW_PREFIX/\"share/icons/hicolor\"",
+          "update_gtk_icon_cache",
+        ],
+        [
+          "system Formula[\"shared-mime-info\"].opt_bin/\"update-mime-database\", " \
+          "HOMEBREW_PREFIX/\"share/mime\"",
+          "update_mime_database",
+        ],
+        [
+          "system Formula[\"desktop-file-utils\"].opt_bin/\"update-desktop-database\", " \
+          "HOMEBREW_PREFIX/\"share/applications\"",
+          "update_desktop_database",
+        ],
+      ], T::Array[[String, String]]).to_h
+      REBUILD_ACTION_STEP_LINES = T.let(rebuild_action_step_lines.freeze, T::Hash[String, String])
 
       sig { params(file_path: String).returns(T::Boolean) }
       def official_homebrew_tap?(file_path)
@@ -262,114 +264,6 @@ module RuboCop
 
       private
 
-      sig { params(send_node: RuboCop::AST::SendNode).void }
-      def add_compatibility_step_keyword_offenses(send_node)
-        replacements = COMPATIBILITY_STEP_KEYWORD_REPLACEMENTS[send_node.method_name]
-        return if replacements.nil?
-
-        options = send_node.last_argument
-        return unless options&.hash_type?
-
-        options = T.cast(options, RuboCop::AST::HashNode)
-        options.pairs.each do |pair|
-          next unless pair.key.sym_type?
-          next unless (replacement = replacements[pair.key.value])
-
-          message = Kernel.format(LEGACY_STEP_KEYWORD_MSG, keyword: pair.key.value, replacement:)
-          add_offense(pair.key.source_range, message:) do |corrector|
-            correct_compatibility_step_keyword(corrector, send_node, options, pair, replacement)
-          end
-        end
-      end
-
-      sig {
-        params(
-          corrector:   RuboCop::Cop::Corrector,
-          send_node:   RuboCop::AST::SendNode,
-          options:     RuboCop::AST::HashNode,
-          legacy_pair: RuboCop::AST::PairNode,
-          replacement: Symbol,
-        ).void
-      }
-      def correct_compatibility_step_keyword(corrector, send_node, options, legacy_pair, replacement)
-        if replacement == :fingerprint_of
-          corrector.replace(legacy_pair.key.source_range, replacement.to_s)
-          return
-        end
-        return if !legacy_pair.value.true_type? && !legacy_pair.value.false_type?
-
-        canonical_pair = options.pairs.find do |pair|
-          pair != legacy_pair && pair.key.sym_type? && pair.key.value == replacement
-        end
-        if legacy_pair.value.true_type? && canonical_pair.nil?
-          corrector.replace(legacy_pair.key.source_range, replacement.to_s)
-          return
-        end
-
-        if legacy_pair.value.true_type? && canonical_pair && !canonical_pair.value.true_type?
-          corrector.replace(canonical_pair.value.source_range, "true")
-        end
-        pairs = options.pairs
-        index = pairs.index(legacy_pair)
-        return if index.nil?
-
-        range = if (next_pair = pairs[index + 1])
-          legacy_pair.source_range.begin.join(next_pair.source_range.begin)
-        elsif (previous_pair = pairs[index - 1]) && index.positive?
-          previous_pair.source_range.end.join(legacy_pair.source_range.end)
-        else
-          send_node.arguments.fetch(-2).source_range.end.join(legacy_pair.source_range.end)
-        end
-        corrector.remove(range)
-      end
-
-      sig {
-        params(
-          corrector: RuboCop::Cop::Corrector,
-          send_node: RuboCop::AST::SendNode,
-        ).void
-      }
-      def add_compatibility_step_method_corrections(corrector, send_node)
-        case send_node.method_name
-        when :ln_sf
-          add_step_keyword(corrector, send_node, "overwrite: true")
-        when :write
-          options = send_node.last_argument
-          overwrite = options&.hash_type? && T.cast(options, RuboCop::AST::HashNode).pairs.any? do |pair|
-            pair.key.sym_type? && pair.key.value == :overwrite
-          end
-          keyword = "append_newline: true"
-          keyword = "overwrite: false, #{keyword}" unless overwrite
-          add_step_keyword(corrector, send_node, keyword)
-        end
-      end
-
-      sig {
-        params(
-          corrector: RuboCop::Cop::Corrector,
-          send_node: RuboCop::AST::SendNode,
-          keyword:   String,
-        ).void
-      }
-      def add_step_keyword(corrector, send_node, keyword)
-        options = send_node.last_argument
-        if options&.hash_type?
-          options = T.cast(options, RuboCop::AST::HashNode)
-          if (pair = options.pairs.last)
-            corrector.insert_after(pair.source_range, ", #{keyword}")
-          else
-            corrector.replace(options, keyword)
-          end
-        elsif (argument = send_node.last_argument)
-          range = if argument.loc.respond_to?(:heredoc_end) && argument.loc.heredoc_end
-            argument.loc.expression
-          else
-            argument.source_range
-          end
-          corrector.insert_after(range, ", #{keyword}")
-        end
-      end
-
       sig {
         params(
           node:            RuboCop::AST::Node,
@@ -502,7 +396,8 @@ module RuboCop
           end
         end
 
-        return unless fileutils_or_no_receiver?(send_node)
+        receiver = send_node.receiver
+        return if receiver && (!receiver.const_type? || receiver.const_name != "FileUtils")
 
         case send_node.method_name
         when :mkdir, :mkdir_p
@@ -648,8 +543,8 @@ module RuboCop
         return unless (paths = permission_paths_source(send_node.arguments.fetch(0), default_base))
 
         path_source, base = paths
-        "set_permissions #{path_source}, #{permissions_node.source}" \
-          "#{install_step_path_keywords_for_base(base, default_base)}"
+        base_keyword = (base && base != default_base) ? ", base: :#{base}" : ""
+        "set_permissions #{path_source}, #{permissions_node.source}#{base_keyword}"
       end
 
       sig {
@@ -777,17 +672,6 @@ module RuboCop
         return if send_node.receiver || send_node.arguments.present?
 
         send_node.method_name if [:appdir, :staged_path].include?(send_node.method_name)
-      end
-
-      sig { params(base: T.nilable(Symbol), default_base: Symbol).returns(String) }
-      def install_step_path_keywords_for_base(base, default_base)
-        (base && base != default_base) ? ", base: :#{base}" : ""
-      end
-
-      sig { params(send_node: RuboCop::AST::SendNode).returns(T::Boolean) }
-      def fileutils_or_no_receiver?(send_node)
-        receiver = send_node.receiver
-        receiver.nil? || (receiver.const_type? && receiver.const_name == "FileUtils")
       end
 
       sig { params(node: T.nilable(RuboCop::AST::Node)).returns(T.nilable(InstallStepPath)) }

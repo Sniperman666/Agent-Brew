@@ -68,6 +68,10 @@ RSpec.describe Resource do
   end
 
   describe "#livecheck" do
+    it "returns the configured livecheck from a resource block" do
+      expect(resource.livecheck { skip "archived" }).to equal(resource.livecheck)
+    end
+
     specify "when `livecheck` block is set" do
       expect(livecheck_resource.livecheck.url).to eq("https://brew.sh/test/releases")
       expect(livecheck_resource.livecheck.regex).to eq(/foo[._-]v?\d+(?:\.\d+)+\.t/i)
@@ -351,6 +355,109 @@ RSpec.describe Resource do
         allow(manifest).to receive(:cached_download).and_return(cached_download)
 
         expect(manifest.sbom_supplement).to eq(current_tag_supplement)
+      end
+    end
+
+    context "with a cached manifest" do
+      subject(:manifest) do
+        bottle_resource = Resource.new("testball")
+        bottle_resource.version("1.0")
+        bottle_resource.sha256(TEST_SHA256)
+
+        described_class.new(instance_double(Bottle, name: "testball", rebuild: 0, resource: bottle_resource,
+                                                    tag: Utils::Bottles.tag(:all)))
+      end
+
+      let(:cached_download) do
+        (mktmpdir/"manifest.json").tap do |path|
+          path.write(JSON.generate("manifests" => [{ "annotations" => {
+            "org.opencontainers.image.ref.name" => "1.0.all",
+            "sh.brew.bottle.digest"             => TEST_SHA256,
+            "sh.brew.tab"                       => "{}",
+          } }]))
+        end
+      end
+
+      before do
+        allow(manifest).to receive_messages(cached_download:, clear_cache: nil)
+      end
+
+      it "accepts a manifest matching its expected digest" do
+        manifest.sha256(cached_download.sha256)
+
+        expect { manifest.verify_download_integrity(cached_download) }.not_to raise_error
+      end
+
+      it "rejects a manifest that does not match its expected digest" do
+        manifest.sha256(TEST_SHA256)
+
+        expect { manifest.verify_download_integrity(cached_download) }.to raise_error(ChecksumMismatchError)
+      end
+
+      it "only parses a manifest that has no expected digest" do
+        expect { manifest.verify_download_integrity(cached_download) }.not_to raise_error
+      end
+
+      it "lists each bottle's own manifest digest in an index" do
+        cached_download.write(JSON.generate("manifests" => [{
+          "digest"      => "sha256:#{"faceb00c" * 8}",
+          "annotations" => { "sh.brew.bottle.digest" => TEST_SHA256 },
+        }]))
+
+        expect(manifest.platform_manifest_sha256s).to eq(TEST_SHA256 => "faceb00c" * 8)
+      end
+
+      it "refuses to list digests from an index that does not match its expected digest" do
+        manifest.sha256(TEST_SHA256)
+
+        expect { manifest.platform_manifest_sha256s }.to raise_error(ChecksumMismatchError)
+      end
+
+      it "checks the same bytes of an index that it lists digests from" do
+        manifest.sha256(cached_download.sha256)
+        allow(cached_download).to receive(:read).and_return(JSON.generate("manifests" => []))
+
+        expect { manifest.platform_manifest_sha256s }.to raise_error(ChecksumMismatchError)
+      end
+
+      it "reads the tab from a bottle's own manifest" do
+        cached_download.write(JSON.generate("layers" => [], "annotations" => {
+          "org.opencontainers.image.ref.name" => "1.0.all",
+          "sh.brew.bottle.digest"             => TEST_SHA256,
+          "sh.brew.tab"                       => '{"compiler":"clang"}',
+        }))
+
+        expect(manifest.tab).to eq("compiler" => "clang")
+      end
+
+      it "rejects another bottle's own manifest" do
+        cached_download.write(JSON.generate("layers" => [], "annotations" => {
+          "org.opencontainers.image.ref.name" => "1.0.all",
+          "sh.brew.bottle.digest"             => "faceb00c" * 8,
+          "sh.brew.tab"                       => "{}",
+        }))
+
+        expect { manifest.tab }.to raise_error(Resource::BottleManifest::Error, /matching bottle checksum/)
+      end
+
+      it "discards a cached manifest that does not match its expected digest", :aggregate_failures do
+        manifest.sha256(TEST_SHA256)
+
+        expect(manifest).to receive(:clear_cache)
+        expect(manifest.downloaded_and_valid?).to be(false)
+      end
+
+      it "refuses to read a cached manifest that does not match its expected digest" do
+        manifest.sha256(TEST_SHA256)
+
+        expect { manifest.tab }.to raise_error(ChecksumMismatchError)
+      end
+
+      it "checks the same bytes of a cached manifest that it parses" do
+        manifest.sha256(cached_download.sha256)
+        allow(cached_download).to receive(:read).and_return(cached_download.read.sub('"{}"', '"[]"'))
+
+        expect { manifest.tab }.to raise_error(ChecksumMismatchError)
       end
     end
   end

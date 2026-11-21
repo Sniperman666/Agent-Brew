@@ -286,7 +286,7 @@ class SystemCommand
     end
 
     result = Result.new(command, output, status, secrets: @secrets)
-    result.assert_success! if must_succeed?
+    result.assert_success! if @must_succeed
     result
   end
 
@@ -311,6 +311,8 @@ class SystemCommand
   def initialize(executable, args: [], sudo: false, sudo_as_root: false, env: {}, input: [], must_succeed: false,
                  print_stdout: false, print_stderr: true, debug: nil, verbose: nil, secrets: [], chdir: nil,
                  timeout: nil)
+    @expanded_args = T.let(nil, T.nilable(T::Array[String]))
+
     require "extend/ENV"
     @executable = executable
     @args = args
@@ -338,7 +340,8 @@ class SystemCommand
     @print_stderr = print_stderr
     @debug = debug
     @verbose = verbose
-    @secrets = T.let((Array(secrets) + ENV.sensitive_environment.values).uniq, T::Array[String])
+    resolved_secrets = (Array(secrets) + ENV.sensitive_environment.values).uniq
+    @secrets = T.let(resolved_secrets, T::Array[String])
     @chdir = chdir
     @timeout = timeout
     @sandbox = T.let(nil, T.nilable(Sandbox))
@@ -347,7 +350,30 @@ class SystemCommand
 
   sig { returns(T::Array[String]) }
   def command
-    [*command_prefix, executable.to_s, *expanded_args]
+    prefix = if sudo?
+      unless self.class.sudo_available?
+        raise ErrorDuringExecution.new([executable.to_s, *expanded_args], status: 1, secrets: @secrets,
+                                       output: [[:stderr, "sudo is disabled by HOMEBREW_NO_SUDO.\n"]])
+      end
+
+      askpass_flags = ENV.key?("SUDO_ASKPASS") ? ["-A"] : []
+      user_flags = []
+      if Homebrew::EnvConfig.sudo_through_sudo_user?
+        if homebrew_sudo_user.blank?
+          raise ArgumentError, "`$HOMEBREW_SUDO_THROUGH_SUDO_USER` set but `$SUDO_USER` unset!"
+        end
+
+        user_flags += ["--prompt", "Password for %p:", "-u", homebrew_sudo_user,
+                       *askpass_flags,
+                       "-E", *env_args,
+                       "--", "/usr/bin/sudo"]
+      end
+      user_flags += ["-u", "root"] if @sudo_as_root
+      ["/usr/bin/sudo", *user_flags, *askpass_flags, "-E", *env_args, "--"]
+    else
+      ["/usr/bin/env"]
+    end
+    [*prefix, executable.to_s, *expanded_args]
   end
 
   private
@@ -368,13 +394,7 @@ class SystemCommand
   attr_reader :env
 
   sig { returns(T::Boolean) }
-  def must_succeed? = @must_succeed
-
-  sig { returns(T::Boolean) }
   def sudo? = @sudo
-
-  sig { returns(T::Boolean) }
-  def sudo_as_root? = @sudo_as_root
 
   sig { returns(T::Boolean) }
   def debug?
@@ -409,47 +429,14 @@ class SystemCommand
   end
 
   sig { returns(T::Array[String]) }
-  def sudo_prefix
-    unless self.class.sudo_available?
-      raise ErrorDuringExecution.new([executable.to_s, *expanded_args], status: 1, secrets: @secrets,
-                                     output: [[:stderr, "sudo is disabled by HOMEBREW_NO_SUDO.\n"]])
-    end
-
-    askpass_flags = ENV.key?("SUDO_ASKPASS") ? ["-A"] : []
-    user_flags = []
-    if Homebrew::EnvConfig.sudo_through_sudo_user?
-      if homebrew_sudo_user.blank?
-        raise ArgumentError, "`$HOMEBREW_SUDO_THROUGH_SUDO_USER` set but `$SUDO_USER` unset!"
-      end
-
-      user_flags += ["--prompt", "Password for %p:", "-u", homebrew_sudo_user,
-                     *askpass_flags,
-                     "-E", *env_args,
-                     "--", "/usr/bin/sudo"]
-    end
-    user_flags += ["-u", "root"] if sudo_as_root?
-    ["/usr/bin/sudo", *user_flags, *askpass_flags, "-E", *env_args, "--"]
-  end
-
-  sig { returns(T::Array[String]) }
-  def env_prefix
-    ["/usr/bin/env", *env_args]
-  end
-
-  sig { returns(T::Array[String]) }
-  def command_prefix
-    sudo? ? sudo_prefix : env_prefix
-  end
-
-  sig { returns(T::Array[String]) }
   def expanded_args
-    @expanded_args ||= T.let(args.map do |arg|
+    @expanded_args ||= args.map do |arg|
       if arg.is_a?(Pathname)
         File.absolute_path(arg)
       else
         arg.to_s
       end
-    end, T.nilable(T::Array[String]))
+    end
   end
 
   class ProcessTerminatedInterrupt < StandardError; end
@@ -483,7 +470,7 @@ class SystemCommand
       nil
     end
 
-    write_input_to(raw_stdin)
+    input.each { raw_stdin.write(it) }
     raw_stdin.close_write
 
     end_time = Time.now + @timeout if @timeout
@@ -535,7 +522,7 @@ class SystemCommand
       env:        T::Hash[String, T.nilable(T.any(String, T::Boolean, PATH))],
       executable: String,
       args:       String,
-      options:    T.untyped,
+      options:    T.anything,
     ).returns([IO, IO, IO, Thread])
   }
   def exec3(env, executable, *args, **options)
@@ -583,11 +570,6 @@ class SystemCommand
     in_r&.close
     out_w&.close
     err_w&.close
-  end
-
-  sig { params(raw_stdin: IO).void }
-  def write_input_to(raw_stdin)
-    input.each { raw_stdin.write(it) }
   end
 
   sig { params(sources: T::Array[IO], _block: T.proc.params(type: Symbol, line: String).void).void }
@@ -654,6 +636,10 @@ class SystemCommand
       ).void
     }
     def initialize(command, output, status, secrets:)
+      @stdout = T.let(nil, T.nilable(String))
+      @stderr = T.let(nil, T.nilable(String))
+      @merged_output = T.let(nil, T.nilable(String))
+
       @command       = command
       @output        = output
       @status        = status
@@ -670,21 +656,21 @@ class SystemCommand
 
     sig { returns(String) }
     def stdout
-      @stdout ||= T.let(@output.select { |type,| type == :stdout }
-                               .map { |_, line| line }
-                               .join, T.nilable(String))
+      @stdout ||= @output.select { |type,| type == :stdout }
+                         .map { |_, line| line }
+                         .join
     end
 
     sig { returns(String) }
     def stderr
-      @stderr ||= T.let(@output.select { |type,| type == :stderr }
-                               .map { |_, line| line }
-                               .join, T.nilable(String))
+      @stderr ||= @output.select { |type,| type == :stderr }
+                         .map { |_, line| line }
+                         .join
     end
 
     sig { returns(String) }
     def merged_output
-      @merged_output ||= T.let(@output.map { |_, line| line }.join, T.nilable(String))
+      @merged_output ||= @output.map { |_, line| line }.join
     end
 
     sig { returns(T::Boolean) }
@@ -703,21 +689,21 @@ class SystemCommand
     sig { returns(T.untyped) }
     def plist
       require "plist"
-      @plist ||= T.let(begin
-        output = stdout
+      return @plist if @plist
 
-        output = output.sub(/\A(.*?)(\s*<\?\s*xml)/m) do
-          warn_plist_garbage(Regexp.last_match(1))
-          Regexp.last_match(2)
-        end
+      output = stdout
 
-        output = output.sub(%r{(<\s*/\s*plist\s*>\s*)(.*?)\Z}m) do
-          warn_plist_garbage(Regexp.last_match(2))
-          Regexp.last_match(1)
-        end
+      output = output.sub(/\A(.*?)(\s*<\?\s*xml)/m) do
+        warn_plist_garbage(Regexp.last_match(1))
+        Regexp.last_match(2)
+      end
 
-        Plist.parse_xml(output, marshal: false)
-      end, T.untyped)
+      output = output.sub(%r{(<\s*/\s*plist\s*>\s*)(.*?)\Z}m) do
+        warn_plist_garbage(Regexp.last_match(2))
+        Regexp.last_match(1)
+      end
+      resolved_plist = Plist.parse_xml(output, marshal: false)
+      @plist = T.let(resolved_plist, T.untyped)
     end
 
     sig { params(garbage: T.nilable(String)).void }

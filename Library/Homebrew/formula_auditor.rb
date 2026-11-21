@@ -22,6 +22,8 @@ module Homebrew
     include Utils::Curl
     include Utils::Output::Mixin
 
+    @aliases = T.let(nil, T.nilable(T::Array[String]))
+
     sig { override.returns(Formula) }
     attr_reader :formula
 
@@ -41,7 +43,6 @@ module Homebrew
         strict:              T::Boolean,
         online:              T::Boolean,
         git:                 T::Boolean,
-        display_cop_names:   T::Boolean,
         only:                T.nilable(T::Array[String]),
         except:              T.nilable(T::Array[String]),
         style_offenses:      T.nilable(T::Array[Style::Offense]),
@@ -51,7 +52,7 @@ module Homebrew
         spdx_exception_data: T.nilable(T::Hash[String, T.untyped]),
       ).void
     }
-    def initialize(formula, new_formula: false, strict: false, online: false, git: false, display_cop_names: false,
+    def initialize(formula, new_formula: false, strict: false, online: false, git: false,
                    only: nil, except: nil, style_offenses: nil, core_tap: false, tap_audit: false,
                    spdx_license_data: nil, spdx_exception_data: nil)
       @formula = formula
@@ -61,17 +62,18 @@ module Homebrew
       @strict = strict
       @online = online
       @git = git
-      @display_cop_names = display_cop_names
       @only = only
       @except = except
       # Accept precomputed style offense results, for efficiency
       @style_offenses = style_offenses
       # Allow the formula tap to be set as homebrew/core, for testing purposes
-      @core_tap = T.let(formula.tap&.core_tap? || core_tap || false, T::Boolean)
+      @core_tap = core_tap
+      @core_tap = true if formula.tap&.core_tap?
       @problems = T.let([], T::Array[T.any(String, T::Hash[Symbol, T.untyped])])
       @new_formula_problems = T.let([], T::Array[T.any(String, T::Hash[Symbol, T.untyped])])
-      @text = T.let(formula.path.open("rb", &:read), String)
-      @specs = T.let(%w[stable head].filter_map { |s| formula.public_send(s) }, T::Array[SoftwareSpec])
+      text = Formulary.formula_contents(formula.path).b
+      @text = T.let(text, String)
+      @specs = T.let([formula.stable, formula.head].compact, T::Array[SoftwareSpec])
       @spdx_license_data = spdx_license_data
       @spdx_exception_data = spdx_exception_data
       @tap_audit = tap_audit
@@ -83,10 +85,7 @@ module Homebrew
       return unless @style_offenses
 
       @style_offenses.each do |offense|
-        cop_name = "#{offense.cop_name}: " if @display_cop_names
-        message = "#{cop_name}#{offense.message}"
-
-        problem message, location: offense.location, corrected: offense.corrected?
+        problem offense.message, location: offense.location, corrected: offense.corrected?
       end
     end
 
@@ -177,7 +176,7 @@ module Homebrew
     sig { returns(T::Array[String]) }
     def self.aliases
       # core aliases + tap alias names + tap alias full name
-      @aliases ||= T.let(Formula.aliases + Formula.tap_aliases, T.nilable(T::Array[String]))
+      @aliases ||= Formula.aliases + Formula.tap_aliases
     end
 
     sig { void }
@@ -340,6 +339,7 @@ module Homebrew
 
     sig { void }
     def audit_deps
+      formula = self.formula
       @specs.each do |spec|
         # Check for things we don't like to depend on.
         # We allow non-Homebrew installs whenever possible.
@@ -412,26 +412,24 @@ module Homebrew
             EOS
           end
 
-          if dep_f.deprecated? && !formula.deprecated? && !formula.disabled?
+          if dep_f.disabled? && !formula.disabled?
+            problem <<~EOS
+              Dependency '#{dep.name}' is disabled but has un-disabled dependents. Either
+              un-disable '#{dep.name}' or disable it and all of its dependents.
+            EOS
+          elsif dep_f.deprecated? && !formula.deprecated? && !formula.disabled?
             problem <<~EOS
               Dependency '#{dep.name}' is deprecated but has un-deprecated dependents. Either
               un-deprecate '#{dep.name}' or deprecate it and all of its dependents.
             EOS
           end
 
-          if dep_f.disabled? && !formula.disabled?
-            problem <<~EOS
-              Dependency '#{dep.name}' is disabled but has un-disabled dependents. Either
-              un-disable '#{dep.name}' or disable it and all of its dependents.
-            EOS
-          end
-
           # we can only verify the OS requirement of the currently running platform
           os_req = if Homebrew::SimulateSystem.simulating_or_running_on_linux? &&
-                      !dep_f.supports_linux? && !spec.depends_on_macos_set_top_level?
+                      !dep_f.supports_linux? && !spec.requires_macos?
             "macOS"
           elsif Homebrew::SimulateSystem.simulating_or_running_on_macos? &&
-                !dep_f.supports_macos? && !spec.depends_on_linux_set_top_level?
+                !dep_f.supports_macos? && !spec.requires_linux?
             "Linux"
           end
           problem <<~EOS if os_req
@@ -456,7 +454,7 @@ module Homebrew
 
         next unless @core_tap
 
-        if spec.requirements.map(&:recommended?).any? || spec.requirements.map(&:optional?).any?
+        if spec.requirements.any?(&:recommended?) || spec.requirements.any?(&:optional?)
           problem "Formulae in homebrew/core should not have optional or recommended requirements"
         end
       end
@@ -651,11 +649,7 @@ module Homebrew
       github_runner = GitHub::Actions.env_set? && !ENV["GITHUB_ACTIONS_HOMEBREW_SELF_HOSTED"]
       return if homepage.match?(%r{^https?://www\.(?:non)?gnu\.org/.+}) && github_runner
 
-      use_homebrew_curl = [:stable, :head].any? do |spec_name|
-        next false unless (spec = formula.public_send(spec_name))
-
-        spec.using == :homebrew_curl
-      end
+      use_homebrew_curl = @specs.any? { |spec| spec.using == :homebrew_curl }
 
       if (http_content_problem = curl_check_http_content(
         homepage,
@@ -825,51 +819,22 @@ module Homebrew
 
     sig { void }
     def audit_github_repository
-      user, repo = get_repo_data(SharedAudits::NOTABILITY_REPOSITORY_REGEXES.fetch(:github)) if @new_formula
-
-      return if user.blank? || repo.nil?
-
-      self_submission = self_submission?(user)
-      warning = SharedAudits.github(user, repo, self_submission:)
-      return if warning.nil?
-
-      new_formula_problem warning
+      check_repository_notability(:github)
     end
 
     sig { void }
     def audit_gitlab_repository
-      user, repo = get_repo_data(SharedAudits::NOTABILITY_REPOSITORY_REGEXES.fetch(:gitlab)) if @new_formula
-      return if user.blank? || repo.nil?
-
-      self_submission = self_submission?(user)
-      warning = SharedAudits.gitlab(user, repo, self_submission:)
-      return if warning.nil?
-
-      new_formula_problem warning
+      check_repository_notability(:gitlab)
     end
 
     sig { void }
     def audit_bitbucket_repository
-      user, repo = get_repo_data(SharedAudits::NOTABILITY_REPOSITORY_REGEXES.fetch(:bitbucket)) if @new_formula
-      return if user.blank? || repo.nil?
-
-      self_submission = self_submission?(user)
-      warning = SharedAudits.bitbucket(user, repo, self_submission:)
-      return if warning.nil?
-
-      new_formula_problem warning
+      check_repository_notability(:bitbucket)
     end
 
     sig { void }
     def audit_forgejo_repository
-      user, repo = get_repo_data(SharedAudits::NOTABILITY_REPOSITORY_REGEXES.fetch(:forgejo)) if @new_formula
-      return if user.blank? || repo.nil?
-
-      self_submission = self_submission?(user)
-      warning = SharedAudits.forgejo(user, repo, self_submission:)
-      return if warning.nil?
-
-      new_formula_problem warning
+      check_repository_notability(:forgejo)
     end
 
     sig { params(regex: Regexp).returns(T.nilable([String, String])) }
@@ -891,12 +856,13 @@ module Homebrew
 
     sig { void }
     def audit_specs
+      formula = self.formula
       problem "HEAD-only (no stable download)" if head_only?(formula) && @core_tap
 
-      %w[Stable HEAD].each do |name|
-        spec_name = name.downcase.to_sym
-        next unless (spec = formula.public_send(spec_name))
+      { "Stable" => formula.stable, "HEAD" => formula.head }.each do |name, spec|
+        next unless spec
 
+        spec_name = name.downcase.to_sym
         except = @except.to_a
         if spec_name == :head &&
            formula.tap&.audit_exception(:head_non_default_branch_allowlist, formula.name, spec.specs[:branch])
@@ -955,12 +921,11 @@ module Homebrew
       return unless stable
       return unless (url = stable.url)
 
-      version = stable.version
-      problem "Stable: version (#{version}) is set to a string without a digit" unless /\d/.match?(version.to_s)
+      version = stable.version.to_s
+      problem "Stable: version (#{version}) is set to a string without a digit" unless /\d/.match?(version)
 
-      stable_version_string = version.to_s
-      if stable_version_string.start_with?("HEAD")
-        problem "Stable: non-HEAD version (#{stable_version_string}) should not begin with `HEAD`"
+      if version.start_with?("HEAD")
+        problem "Stable: non-HEAD version (#{version}) should not begin with `HEAD`"
       end
 
       stable_url_version = Version.parse(url)
@@ -980,7 +945,7 @@ module Homebrew
       case url
       when /[\d._-](alpha|beta|rc\d)/
         matched = Regexp.last_match(1)
-        version_prefix = stable_version_string.sub(/\d+$/, "")
+        version_prefix = version.sub(/\d+$/, "")
         return if formula.tap&.audit_exception :unstable_allowlist, formula.name, version_prefix
         return if formula.tap&.audit_exception :unstable_devel_allowlist, formula.name, version_prefix
 
@@ -1101,7 +1066,7 @@ module Homebrew
       return if changed_dependency_paths.empty?
 
       missing_compatibility_bumps = changed_dependency_paths.filter_map do |path|
-        changed_formula = Formulary.factory(path)
+        changed_formula = Formulary.from_tap_path(path)
         # Each changed dependency that updates its version must raise its compatibility_version by exactly one.
         _, base_ref_dependency_version_info = committed_version_info(formula: changed_formula)
         previous_dependency_version = base_ref_dependency_version_info[:version]
@@ -1157,7 +1122,7 @@ module Homebrew
       return unless formula.valid_platform?
 
       dependent_revision_bumps = changed_formulae_paths(tap).filter_map do |path|
-        changed_formula = Formulary.factory(path)
+        changed_formula = Formulary.from_tap_path(path)
         next if changed_formula.name == formula.name
 
         dependencies = changed_formula.recursive_dependencies.map(&:name)
@@ -1247,9 +1212,7 @@ module Homebrew
 
     sig { void }
     def audit_text
-      bin_names = Set.new
-      bin_names << formula.name
-      bin_names += formula.aliases
+      bin_names = [formula.name, *formula.aliases].to_set
       [formula.bin, formula.sbin].each do |dir|
         next unless dir.exist?
 
@@ -1268,8 +1231,7 @@ module Homebrew
     sig { void }
     def audit_reverse_migration
       # Only enforce for new formula being re-added to core
-      return unless @strict
-      return unless @core_tap
+      return if !@strict || !@core_tap
       return unless formula.tap!.tap_migrations.key?(formula.name)
 
       problem <<~EOS
@@ -1400,6 +1362,17 @@ module Homebrew
     end
 
     private
+
+    sig { params(service: Symbol).void }
+    def check_repository_notability(service)
+      return unless @new_formula
+
+      user, repo = get_repo_data(SharedAudits::NOTABILITY_REPOSITORY_REGEXES.fetch(service))
+      return if user.blank? || repo.nil?
+
+      warning = SharedAudits.public_send(service, user, repo, self_submission: self_submission?(user))
+      new_formula_problem warning if warning
+    end
 
     sig { params(message: String, location: T.nilable(Homebrew::SourceLocation), corrected: T::Boolean).void }
     def problem(message, location: nil, corrected: false)

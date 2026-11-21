@@ -69,32 +69,41 @@ module Homebrew
       @name = T.let(name, String)
       @head = head
 
-      if version.present?
-        version = Version.new(version)
-        odebug "version from user: #{version}"
+      resolved_version = version.blank? ? Version::NULL : Version.new(version)
+      @version = T.let(resolved_version, Version)
+      @version_in_url = T.let(false, T::Boolean)
+
+      if @version.present?
+        odebug "version from user: #{@version}"
       else
-        version = Version.detect(url)
-        odebug "version from url: #{version}"
+        @version_in_url = Version.detect(url).present?
+        odebug "version in url: #{@version_in_url}"
       end
 
       if fetch && user && repository
         github = GitHub.repository(user, repository)
 
-        if version.null? && !head
+        if @version.blank? && !@version_in_url && !head
           begin
-            latest_release = GitHub.get_latest_release(user, repository)
-            version = Version.new(latest_release.fetch("tag_name"))
-            odebug "github: version from latest_release: #{version}"
-
-            @url = "https://github.com/#{user}/#{repository}/archive/refs/tags/#{version}.tar.gz"
+            tag = GitHub.get_latest_release(user, repository).fetch("tag_name")
+            @url = "https://github.com/#{user}/#{repository}/archive/refs/tags/#{tag}.tar.gz"
             odebug "github: url changed to source archive #{@url}"
+
+            # detect(@url) removes v prefix from tags, and new(tag) doesn't
+            tag_version = Version.new(tag.delete_prefix("v"))
+            if Version.detect(@url) == tag_version
+              @version_in_url = true
+            else
+              @version = tag_version
+              odebug "github: version #{@version} from tag"
+            end
+            odebug "version in url (github): #{@version_in_url}"
           rescue GitHub::API::HTTPNotFoundError
             odebug "github: latest_release lookup failed: #{url}"
           end
         end
       end
       @github = T.let(github, T.untyped)
-      @version = T.let(version, Version)
 
       @sha256 = T.let(nil, T.nilable(String))
       @desc = T.let("", String)
@@ -115,7 +124,7 @@ module Homebrew
       path = @tap.new_formula_path(@name)
       raise "#{path} already exists" if path.exist?
 
-      if @version.nil? || @version.null?
+      if @version.blank? && !@version_in_url
         odie "Version cannot be determined from URL. Explicitly set the version with `--set-version` instead."
       end
 
@@ -147,23 +156,7 @@ module Homebrew
       end
 
       path.dirname.mkpath
-      path.write ERB.new(template, trim_mode: "<>").result(binding)
-      path
-    end
-
-    private
-
-    sig { params(name: String).returns(String) }
-    def latest_versioned_formula(name)
-      name_prefix = "#{name}@"
-      CoreTap.instance.formula_names
-             .select { |f| f.start_with?(name_prefix) }
-             .max_by { |v| Gem::Version.new(v.sub(name_prefix, "")) } || "python"
-    end
-
-    sig { returns(String) }
-    def template
-      <<~'ERB'
+      path.write ERB.new(<<~'ERB', trim_mode: "<>").result(binding)
         # Documentation: https://docs.brew.sh/Formula-Cookbook
         #                https://docs.brew.sh/rubydoc/Formula
         # PLEASE REMOVE ALL GENERATED COMMENTS BEFORE SUBMITTING YOUR PULL REQUEST!
@@ -176,7 +169,7 @@ module Homebrew
           homepage <%= @homepage.to_s.inspect %>
         <% unless @head %>
           url <%= @url.inspect %>
-        <% unless @version.detected_from_url? %>
+        <% unless @version_in_url %>
           version <%= @version.to_s.delete_prefix("v").inspect %>
         <% end %>
           sha256 <%= @sha256.to_s.inspect %>
@@ -341,6 +334,17 @@ module Homebrew
           end
         end
       ERB
+      path
+    end
+
+    private
+
+    sig { params(name: String).returns(String) }
+    def latest_versioned_formula(name)
+      name_prefix = "#{name}@"
+      CoreTap.instance.formula_names
+             .select { |f| f.start_with?(name_prefix) }
+             .max_by { |v| Gem::Version.new(v.sub(name_prefix, "")) } || "python"
     end
   end
 end

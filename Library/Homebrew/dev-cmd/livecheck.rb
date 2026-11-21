@@ -64,47 +64,44 @@ module Homebrew
           puts Homebrew::EnvConfig.livecheck_watchlist if Homebrew::EnvConfig.livecheck_watchlist.present?
         end
 
-        formulae_and_casks_to_check = T.let(
-          Homebrew::API.with_no_api_env do
-            if args.tap
-              tap = Tap.fetch(args.tap)
-              formulae = args.cask? ? [] : tap.formula_files.map { |path| Formulary.factory(path) }
-              casks = args.formula? ? [] : tap.cask_files.map { |path| Cask::CaskLoader.load(path) }
-              formulae + casks
-            elsif args.installed?
-              formulae = args.cask? ? [] : Formula.installed
-              casks = args.formula? ? [] : Cask::Caskroom.casks
-              formulae + casks
-            elsif args.named.present?
-              args.named.to_formulae_and_casks_with_taps
-            elsif File.exist?(watchlist_path)
-              begin
-                # This removes blank lines, comment lines, and trailing comments
-                names = Pathname.new(watchlist_path).read.lines
-                                .filter_map do |line|
-                                  comment_index = line.index("#")
-                                  next if comment_index&.zero?
+        formulae_and_casks_to_check = Homebrew::API.with_no_api_env do
+          if args.tap
+            tap = Tap.fetch(args.tap)
+            formulae = args.cask? ? [] : tap.formula_files.map { |path| Formulary.from_path(path) }
+            casks = args.formula? ? [] : tap.cask_files.map { |path| Cask::CaskLoader.from_path(path) }
+            formulae + casks
+          elsif args.installed?
+            formulae = args.cask? ? [] : Formula.installed
+            casks = args.formula? ? [] : Cask::Caskroom.casks
+            formulae + casks
+          elsif args.named.present?
+            args.named.to_formulae_and_casks_with_taps
+          elsif File.exist?(watchlist_path)
+            begin
+              # This removes blank lines, comment lines, and trailing comments
+              names = Pathname.new(watchlist_path).read.lines
+                              .filter_map do |line|
+                                comment_index = line.index("#")
+                                next if comment_index&.zero?
 
-                                  line = line[0...comment_index] if comment_index
-                                  line&.strip.presence
-                                end
+                                line = line[0...comment_index] if comment_index
+                                line&.strip.presence
+                              end
 
-                named_args = CLI::NamedArgs.new(*names, parent: args)
-                named_args.to_formulae_and_casks(ignore_unavailable: true)
-              rescue Errno::ENOENT => e
-                onoe e
-              end
-            else
-              formulae = args.cask? ? [] : Formula.all
-              casks = args.formula? ? [] : Cask::Cask.all
-              formulae + casks
+              named_args = CLI::NamedArgs.new(*names, parent: args)
+              named_args.to_formulae_and_casks(ignore_unavailable: true)
+            rescue Errno::ENOENT => e
+              onoe e
             end
-          end,
-          T::Array[T.any(Formula, Cask::Cask)],
-        )
+          else
+            formulae = args.cask? ? [] : Formula.all
+            casks = args.formula? ? [] : Cask::Cask.all
+            formulae + casks
+          end
+        end
 
         skipped_autobump = T.let(false, T::Boolean)
-        if skip_autobump?
+        if !args.autobump? && !Homebrew::EnvConfig.livecheck_autobump?
           autobump_lists = {}
 
           formulae_and_casks_to_check = formulae_and_casks_to_check.reject do |formula_or_cask|
@@ -129,19 +126,18 @@ module Homebrew
         raise UsageError, "No formulae or casks to check." if formulae_and_casks_to_check.blank? && !skipped_autobump
         return if formulae_and_casks_to_check.blank?
 
-        options = {
-          json:                 args.json?,
+        Livecheck.run_checks(
+          formulae_and_casks_to_check,
           full_name:            args.full_name?,
           handle_name_conflict: !args.formula? && !args.cask?,
           check_resources:      args.resources?,
+          json:                 args.json?,
           newer_only:           args.newer_only?,
           extract_plist:        args.extract_plist?,
-          quiet:                args.quiet?,
           debug:                args.debug?,
+          quiet:                args.quiet?,
           verbose:              args.verbose?,
-        }.compact
-
-        Livecheck.run_checks(formulae_and_casks_to_check, **options)
+        )
       end
 
       private
@@ -149,11 +145,6 @@ module Homebrew
       sig { returns(String) }
       def watchlist_path
         @watchlist_path ||= T.let(File.expand_path(Homebrew::EnvConfig.livecheck_watchlist), T.nilable(String))
-      end
-
-      sig { returns(T::Boolean) }
-      def skip_autobump?
-        !(args.autobump? || Homebrew::EnvConfig.livecheck_autobump?)
       end
     end
   end

@@ -85,6 +85,7 @@ homepage "https://www.example.com", browsed: "2026-07-26"
 ```
 
 This skips automated homepage availability audits for one year. Do not use a future date.
+A homepage override that changes the URL needs its own browser check.
 
 ### Fill in the `desc`
 
@@ -308,6 +309,16 @@ Use [Language-Specific Formulae](Language-Specific-Formulae.md) for Python, Node
 Use [`resource`](/rubydoc/Formula.html#resource-class_method) blocks when dependencies need separate immutable URLs and SHA-256 checksums.
 Do not rely on packages installed in the contributor's global language environment.
 
+Use [`dep`](/rubydoc/Formula.html#dep-instance_method) when the active spec declares exactly one matching dependency.
+For example, `dep("openssl").opt_lib` gives the stable library directory for the declared OpenSSL version.
+The returned dependency also provides `opt_prefix`, `opt_bin`, `opt_include` and `opt_libexec`.
+
+Use [`deps`](/rubydoc/Formula.html#deps-instance_method) to get the active spec's direct dependencies.
+Pass a name or regular expression to filter the collection.
+For example, `deps("postgresql").map(&:to_formula)` returns formula objects for the declared PostgreSQL dependencies.
+A name such as `ffmpeg-full` also matches versioned variants such as `ffmpeg@7-full`.
+If no dependency matches, `deps` returns an empty collection.
+
 ### Install the formula
 
 ```sh
@@ -326,6 +337,14 @@ The [`test do`](/rubydoc/Formula.html#test-class_method) block automatically cre
 
 On macOS, the test sandbox allows Unix socket connections within `testpath`, including its subdirectories, even when the formula disables network access for tests.
 Create sockets for test services in this directory; connections to sockets elsewhere are denied except for Homebrew's internal communication and, when network access is allowed, macOS DNS resolution.
+
+Use [`with_test_process`](/rubydoc/Homebrew/Assertions.html#with_test_process-instance_method) to run a background command while making assertions.
+Pass the executable and each argument separately.
+For shell setup, pass `"/bin/sh"`, `"-c"` and a script that uses `exec` to replace the shell with the process to clean up.
+The helper terminates and reaps the process when the block exits.
+The block may also reap the process itself.
+Use a minus-prefixed signal such as `"-TERM"` with `pgroup: true` to send both signals to the process group.
+If the process or selected group is still running five seconds after the requested signal, the helper sends `KILL`.
 
 We want tests that don't require any user input and test the basic functionality of the application. For example `foo build-foo input.foo` is a good test and (despite their widespread use) `foo --version` and `foo --help` are bad tests. However, a bad test is better than no test at all.
 
@@ -505,13 +524,13 @@ system "cmake", "-S", ".", "-B", "build", *std_cmake_args(install_prefix: libexe
 
 Always pass CMake an explicit source directory (`-S`) and build directory (`-B`) rather than relying on the current working directory.
 
-Homebrew provides helpers for Cabal, Cargo, CMake, Autoconf, Go, Meson, npm, pip and Zig builds.
+Homebrew provides helpers for Cabal, Cargo, CMake, Autoconf, Go, Meson, npm, pip, Shards, Swift and Zig builds.
 Pass the helper directly to the build command rather than copying its expanded argument list, because defaults change with Homebrew's build and security policy.
 Use the [`Formula` class API](/rubydoc/Formula.html) for each helper's current signature, supported overrides and generated arguments.
 
 Use `std_npm_args` for npm installations as described in [Language-Specific Formulae](Language-Specific-Formulae.md#standard-npm-installation).
 Use `std_pip_args` for direct pip installations as described in [Language-Specific Formulae](Language-Specific-Formulae.md#installing-python-bindings).
-`std_go_args` also provides supported ways to set `-ldflags`, `-gcflags` and `-tags`; see the [`babelfish`](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/b/babelfish.rb) and [`wazero`](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/w/wazero.rb) formulae for current examples.
+Use `std_go_args` for Go builds as described in [Language-Specific Formulae](Language-Specific-Formulae.md#go).
 
 ### `bin.install "foo"`
 
@@ -727,6 +746,7 @@ on_system :linux, macos: :sonoma_or_older do
 end
 ```
 
+An OS requirement inside an architecture block applies on every OS for that architecture.
 To check multiple conditions, nest the corresponding blocks. For example, the following code adds a `gettext` build dependency when on ARM *and* macOS:
 
 ```ruby
@@ -1287,6 +1307,12 @@ end
 ```
 
 To find the file we append `.plist` to the `launchd` service name and `.service` to the `systemd` service name internally.
+
+The service file determines which commands run and with which privileges.
+`sudo brew services start` installs it as a system service.
+Its commands will run as root unless the service specifies another user.
+Running `brew` with `sudo` also trusts the Homebrew prefix owner to run arbitrary code as root: they can modify `brew` itself and the code it loads.
+See [Why does Homebrew say sudo is bad?](FAQ.md#why-does-homebrew-say-sudo-is-bad) for details.
 
 #### Formula-defined service file
 

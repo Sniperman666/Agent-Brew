@@ -204,6 +204,8 @@ RSpec.describe Patch do
     end
 
     it "rejects an Index header that escapes via `..`", :needs_macos do
+      skip "Requires BSD `patch`." if MacOS.version < :ventura
+
       mktmpdir do |base|
         patch = <<~EOS
           Index: a/../escape.txt
@@ -302,6 +304,8 @@ RSpec.describe Patch do
     end
 
     it "rejects an escaping target that `patch` only names as a reject file", :needs_macos do
+      skip "Requires BSD `patch`." if MacOS.version < :ventura
+
       mktmpdir do |base|
         patch = <<~EOS
           --- a/../escape.txt
@@ -317,6 +321,8 @@ RSpec.describe Patch do
     end
 
     it "rejects a target reaching outside through a symlinked directory", :needs_macos do
+      skip "Requires BSD `patch`." if MacOS.version < :ventura
+
       mktmpdir do |base|
         (base/"src").mkpath
         outside = base.parent/"outside"
@@ -338,39 +344,83 @@ RSpec.describe Patch do
     end
   end
 
+  describe ".apply" do
+    include Context
+
+    let(:patch) do
+      <<~EOS
+        --- a/foo.c
+        +++ b/foo.c
+        @@ -1 +1 @@
+        -old
+        +new
+      EOS
+    end
+
+    it "hides the `patch` output" do
+      mktmpdir do |base|
+        (base/"foo.c").write("old\n")
+
+        expect { described_class.apply(patch, strip: :p1, base:) }.not_to output.to_stdout
+      end
+    end
+
+    it "prints the `patch` output when verbose" do
+      mktmpdir do |base|
+        (base/"foo.c").write("old\n")
+
+        expect { with_context(verbose: true) { described_class.apply(patch, strip: :p1, base:) } }
+          .to output("patching file foo.c\n").to_stdout
+      end
+    end
+
+    it "includes the `patch` output in the error when it fails" do
+      mktmpdir do |base|
+        (base/"foo.c").write("other\n")
+
+        expect { described_class.apply(patch, strip: :p1, base:) }
+          .to raise_error(ErrorDuringExecution, /patching file foo\.c/)
+      end
+    end
+  end
+
   describe "#resolves" do
     it "merges explicit resolves with CVEs inferred from url and apply paths" do
-      patch = T.cast(described_class.create(:p1, nil) do
+      patch = described_class.create(:p1, nil) do
         url "https://example.com/CVE-2024-1111.patch"
         apply "patches/cve-2024-2222.patch"
         resolves "CVE-2024-3333"
-      end, ExternalPatch)
+      end
+      patch = T.cast(patch, ExternalPatch)
       expect(patch.resolves).to eq(["CVE-2024-3333", "CVE-2024-1111", "CVE-2024-2222"])
     end
 
     it "carries explicit resolves through to a local file patch and infers from the file path" do
-      patch = T.cast(described_class.create(:p1, nil) do
+      patch = described_class.create(:p1, nil) do
         file "Patches/CVE-2024-1234.diff"
         resolves "CVE-2024-5678"
-      end, LocalPatch)
+      end
+      patch = T.cast(patch, LocalPatch)
       expect(patch.resolves).to eq(["CVE-2024-5678", "CVE-2024-1234"])
     end
   end
 
   describe "#type" do
     it "stores a valid type on an external patch" do
-      patch = T.cast(described_class.create(:p1, nil) do
+      patch = described_class.create(:p1, nil) do
         url "https://example.com/foo.diff"
         type :backport
-      end, ExternalPatch)
+      end
+      patch = T.cast(patch, ExternalPatch)
       expect(patch.type).to eq(:backport)
     end
 
     it "carries type through to a local file patch" do
-      patch = T.cast(described_class.create(:p1, nil) do
+      patch = described_class.create(:p1, nil) do
         file "Patches/foo.diff"
         type :unofficial
-      end, LocalPatch)
+      end
+      patch = T.cast(patch, LocalPatch)
       expect(patch.type).to eq(:unofficial)
     end
 

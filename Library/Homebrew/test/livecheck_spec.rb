@@ -16,7 +16,7 @@ RSpec.describe Livecheck do
   let(:livecheck_f) { described_class.new(f.class) }
 
   let(:c) do
-    Cask::CaskLoader.load(+<<-RUBY)
+    Cask::CaskLoader.from_content(+<<-RUBY)
       cask "test" do
         version "0.0.1,2"
 
@@ -130,6 +130,20 @@ RSpec.describe Livecheck do
     it "sets @throttle_days to provided Integer" do
       livecheck_f.throttle(days: 1)
       expect(livecheck_f.throttle_days).to eq(1)
+    end
+
+    it "raises an ArgumentError if both `rate` and `days` arguments are provided" do
+      expect { livecheck_f.throttle(10, days: 1) }.to raise_error ArgumentError
+    end
+
+    it "raises an ArgumentError if `@throttle` is set and `days` is provided" do
+      livecheck_f.throttle(10)
+      expect { livecheck_f.throttle(days: 1) }.to raise_error ArgumentError
+    end
+
+    it "raises an ArgumentError if `@throttle_days` is set and `rate` is provided" do
+      livecheck_f.throttle(days: 1)
+      expect { livecheck_f.throttle(10) }.to raise_error ArgumentError
     end
   end
 
@@ -257,12 +271,11 @@ RSpec.describe Livecheck do
       end
     end
 
-    test_each_hash({
-      needs_arm:   "arm",
-      needs_intel: "intel",
-    }) do |metadata, expected_arch|
-      it "delegates `arch` in `livecheck` block to `package_or_resource`", metadata do
-        expect(c_arch.livecheck.url).to eq("https://brew.sh/#{expected_arch}")
+    test_each([:arm, :intel]) do |arch|
+      it "delegates `arch` in `livecheck` block to `package_or_resource` on #{arch}" do
+        Homebrew::SimulateSystem.with(arch:) do
+          expect(c_arch.livecheck.url).to eq("https://brew.sh/#{arch}")
+        end
       end
     end
   end
@@ -285,12 +298,11 @@ RSpec.describe Livecheck do
       end
     end
 
-    test_each_hash({
-      needs_macos: "macos",
-      needs_linux: "linux",
-    }) do |metadata, expected_os|
-      it "delegates `os` in `livecheck` block to `package_or_resource`", metadata do
-        expect(c_os.livecheck.url).to eq("https://brew.sh/#{expected_os}")
+    test_each([:macos, :linux]) do |os|
+      it "delegates `os` in `livecheck` block to `package_or_resource` on #{os}" do
+        Homebrew::SimulateSystem.with(os:) do
+          expect(c_os.livecheck.url).to eq("https://brew.sh/#{os}")
+        end
       end
     end
   end

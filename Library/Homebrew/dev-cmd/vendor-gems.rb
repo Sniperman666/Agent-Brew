@@ -45,8 +45,9 @@ module Homebrew
             end
           end
 
-          ohai "bundle install --standalone"
-          run_bundle "install", "--standalone"
+          standalone_groups = ["default", *Utils::GemSetup.valid_gem_groups]
+          ohai "bundle install --standalone #{standalone_groups.join(" ")}"
+          run_bundle "install", "--standalone", *standalone_groups
           Utils::Inreplace.inreplace "vendor/bundle/bundler/setup.rb",
                                      "/extensions/#{Gem::Platform.local}/", "/extensions/\#{Gem::Platform.local}/"
 

@@ -124,6 +124,7 @@ class Bottle
 
     @resource.version(@pkg_version.to_s)
     @resource.checksum = tag_spec.checksum
+    @manifest_checksum = T.let(tag_spec.manifest_checksum, T.nilable(Checksum))
 
     @fetch_tab_retried = T.let(false, T::Boolean)
 
@@ -140,8 +141,13 @@ class Bottle
   def fetch(verify_download_integrity: true, timeout: nil, quiet: false)
     resource.fetch(verify_download_integrity:, timeout:, quiet:)
   rescue DownloadError
-    raise unless fallback_on_error?
+    # Use the default bottle domain as a fallback mirror
+    raise unless @resource.url&.start_with?(Homebrew::EnvConfig.bottle_domain)
+    raise unless Homebrew::EnvConfig.bottle_domain_custom?
 
+    opoo "Bottle missing, falling back to the default domain..."
+    root_url(HOMEBREW_BOTTLE_DEFAULT_DOMAIN)
+    @github_packages_manifest_resource = T.let(nil, T.nilable(Resource::BottleManifest))
     fetch_tab
     retry
   end
@@ -265,11 +271,13 @@ class Bottle
     begin
       # `$HOMEBREW_BOTTLE_DOMAIN` fallback is configured on the resource below.
       resource.fetch(timeout:, quiet:)
-    rescue Resource::BottleManifest::Error
+    rescue Resource::BottleManifest::Error, ChecksumMismatchError => e
+      # Unlike invalid metadata, a manifest with the wrong checksum never
+      # stays cached after the retry, as later reads would not check it.
+      resource.clear_cache if !@fetch_tab_retried || e.is_a?(ChecksumMismatchError)
       raise if @fetch_tab_retried
 
       @fetch_tab_retried = true
-      resource.clear_cache
       retry
     end
   end
@@ -281,7 +289,7 @@ class Bottle
 
     begin
       resource.tab
-    rescue Resource::BottleManifest::Error
+    rescue Resource::BottleManifest::Error, ChecksumMismatchError
       fetch_tab(quiet: true)
       resource.tab
     end
@@ -430,36 +438,43 @@ class Bottle
                            root_url == Homebrew::EnvConfig.bottle_domain
     return if @resource.download_strategy != CurlGitHubPackagesDownloadStrategy && !custom_bottle_domain
 
-    @github_packages_manifest_resource ||= T.let(
-      begin
-        resource = Resource::BottleManifest.new(self)
+    return @github_packages_manifest_resource if @github_packages_manifest_resource
 
-        resource_version = @resource.version
-        odie "resource version is nil" if resource_version.nil?
+    resource = Resource::BottleManifest.new(self)
 
-        version_rebuild = GitHubPackages.version_rebuild(resource_version, rebuild)
-        resource.version(version_rebuild)
+    resource_version = @resource.version
+    odie "resource version is nil" if resource_version.nil?
 
-        image_name = GitHubPackages.image_formula_name(@name)
-        image_tag = GitHubPackages.image_version_rebuild(version_rebuild)
-        manifest_path = "#{image_name}/manifests/#{image_tag}"
-        resource.url(
-          "#{root_url}/#{manifest_path}",
-          using:   CurlGitHubPackagesDownloadStrategy,
-          headers: ["Accept: application/vnd.oci.image.index.v1+json"],
-        )
-        # Give a legacy mirror the first chance to serve the manifest. Many
-        # contain only bottle archives, so retain GHCR as a fallback. By
-        # contrast, `$HOMEBREW_ARTIFACT_DOMAIN` must provide an OCI registry
-        # proxy for bottle blobs and manifests; the strategy rewrites the GHCR
-        # URL for it.
-        resource.mirror("#{HOMEBREW_BOTTLE_DEFAULT_DOMAIN}/#{manifest_path}") if custom_bottle_domain
-        T.cast(resource.downloader, CurlGitHubPackagesDownloadStrategy).resolved_basename =
-          "#{name}-#{version_rebuild}.bottle_manifest.json"
-        resource
-      end,
-      T.nilable(Resource::BottleManifest),
+    version_rebuild = GitHubPackages.version_rebuild(resource_version, rebuild)
+    resource.version(version_rebuild)
+
+    image_name = GitHubPackages.image_formula_name(@name)
+    # The JSON API supplies the digest of this bottle's own manifest; a
+    # bottle block can only supply that of the index listing every bottle.
+    manifest_sha256 = @manifest_checksum&.hexdigest || @spec.manifest_sha256
+    # A digest names one immutable manifest; a tag can be moved to another.
+    manifest_reference = if manifest_sha256
+      "sha256:#{manifest_sha256}"
+    else
+      GitHubPackages.image_version_rebuild(version_rebuild)
+    end
+    manifest_path = "#{image_name}/manifests/#{manifest_reference}"
+    resource.sha256(manifest_sha256) if manifest_sha256
+    resource.url(
+      "#{root_url}/#{manifest_path}",
+      using:   CurlGitHubPackagesDownloadStrategy,
+      headers: ["Accept: application/vnd.oci.image.#{@manifest_checksum ? "manifest" : "index"}.v1+json"],
     )
+    # Give a legacy mirror the first chance to serve the manifest. Many
+    # contain only bottle archives, so retain GHCR as a fallback. By
+    # contrast, `$HOMEBREW_ARTIFACT_DOMAIN` must provide an OCI registry
+    # proxy for bottle blobs and manifests; the strategy rewrites the GHCR
+    # URL for it.
+    resource.mirror("#{HOMEBREW_BOTTLE_DEFAULT_DOMAIN}/#{manifest_path}") if custom_bottle_domain
+    T.cast(resource.downloader, CurlGitHubPackagesDownloadStrategy).resolved_basename =
+      "#{name}-#{version_rebuild}.bottle_manifest.json"
+    @github_packages_manifest_resource = T.let(resource, T.nilable(Resource::BottleManifest))
+    resource
   end
 
   sig { override.returns(String) }
@@ -477,28 +492,6 @@ class Bottle
                                 padded_prefix: tab["padded_prefix"] == true)
   end
 
-  sig { params(specs: T::Hash[Symbol, T.anything]).returns(T::Hash[Symbol, T.anything]) }
-  def select_download_strategy(specs)
-    odie "cannot select download strategy for #{name} because root_url is nil" if @root_url.nil?
-    specs[:using] ||= DownloadStrategyDetector.detect(@root_url)
-    specs[:bottle] = true
-    specs
-  end
-
-  sig { returns(T::Boolean) }
-  def fallback_on_error?
-    # Use the default bottle domain as a fallback mirror
-    if @resource.url&.start_with?(Homebrew::EnvConfig.bottle_domain) &&
-       Homebrew::EnvConfig.bottle_domain_custom?
-      opoo "Bottle missing, falling back to the default domain..."
-      root_url(HOMEBREW_BOTTLE_DEFAULT_DOMAIN)
-      @github_packages_manifest_resource = T.let(nil, T.nilable(Resource::BottleManifest))
-      true
-    else
-      false
-    end
-  end
-
   sig { params(val: T.nilable(String), specs: T::Hash[Symbol, T.anything]).returns(T.nilable(String)) }
   def root_url(val = nil, specs = {})
     return @root_url if val.nil?
@@ -510,7 +503,9 @@ class Bottle
     odie "resource checksum is nil" if resource_checksum.nil?
 
     path, resolved_basename = Utils::Bottles.path_resolved_basename(val, name, resource_checksum, filename)
-    @resource.url("#{val}/#{path}", **select_download_strategy(specs))
+    specs[:using] ||= DownloadStrategyDetector.detect(val)
+    specs[:bottle] = true
+    @resource.url("#{val}/#{path}", **specs)
     return unless resolved_basename.present?
 
     downloader = @resource.downloader

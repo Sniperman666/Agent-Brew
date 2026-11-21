@@ -15,8 +15,8 @@ module Homebrew
       # Weight for each arch must add up to 1.0.
       MACOS_RUNNERS = T.let({
         { symbol: :sequoia,     name: "macos-15", arch: :arm } => 0.0,
-        { symbol: :tahoe,       name: "macos-26", arch: :arm } => 1.0,
-        { symbol: :golden_gate, name: "xcode-27", arch: :arm } => 0.0,
+        { symbol: :tahoe,       name: "macos-26", arch: :arm } => 0.0,
+        { symbol: :golden_gate, name: "xcode-27", arch: :arm } => 1.0,
       }.freeze, T::Hash[T::Hash[Symbol, T.any(Symbol, String)], Float])
       LINUX_RUNNERS = T.let({
         { symbol: :linux, name: "ubuntu-latest", arch: :intel }       => 1.0,
@@ -257,7 +257,9 @@ module Homebrew
 
           audit_exceptions = []
 
-          audit_exceptions << %w[homepage_https_availability] if labels.include?("ci-skip-homepage")
+          if labels.include?("ci-skip-homepage")
+            audit_exceptions << %w[homepage_https_availability homepage_domain_age]
+          end
 
           if labels.include?("ci-skip-livecheck")
             audit_exceptions << %w[hosting_with_livecheck livecheck_https_availability livecheck_version min_os]
@@ -276,7 +278,7 @@ module Homebrew
 
           audit_exceptions << %w[token_valid token_bad_words token_conflicts] if labels.include?("ci-skip-token")
 
-          cask = Cask::CaskLoader.load(path.expand_path)
+          cask = Cask::CaskLoader.from_tap_path(path.expand_path)
 
           runners = runners(cask:)
           puts "::warning file=#{path}::No CI runner supports this cask, so it will not be tested." if runners.empty?

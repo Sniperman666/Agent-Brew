@@ -28,6 +28,8 @@ module Homebrew
         ).void
       }
       def initialize(tap:, git:, dry_run:, fail_fast:, verbose:)
+        @formula_install_ranks = T.let(nil, T.nilable(T::Hash[String, Integer]))
+
         super
         @testing_formulae_with_tested_dependents = T.let([], T::Array[String])
         @tested_dependents_list = T.let(nil, T.nilable(Pathname))
@@ -61,14 +63,12 @@ module Homebrew
 
         download_artifacts_from_previous_run!("dependents{,_#{previous_run_artifact_specifier}*}",
                                               dry_run: args.dry_run?)
-        @skip_candidates = T.let(
-          if (tested_dependents_cache = artifact_cache/@tested_dependents_list).exist?
-            tested_dependents_cache.read.split("\n")
-          else
-            []
-          end,
-          T.nilable(T::Array[String]),
-        )
+        skip_candidates = if (tested_dependents_cache = artifact_cache/@tested_dependents_list).exist?
+          tested_dependents_cache.read.split("\n")
+        else
+          []
+        end
+        @skip_candidates = T.let(skip_candidates, T.nilable(T::Array[String]))
 
         if args.formulae_dependents_shard.present?
           dependent_pairs = @dependent_testing_formulae.flat_map do |formula_name|
@@ -186,7 +186,7 @@ module Homebrew
 
         ohai "Only source building #{max} of #{source_dependents.count} dependents"
 
-        @formula_install_ranks ||= T.let(begin
+        @formula_install_ranks ||= begin
           analytics = begin
             require "api/analytics"
             Homebrew::API::Analytics.fetch "install", 90
@@ -200,7 +200,7 @@ module Homebrew
 
             hash[formula.to_s] = number.to_i
           end
-        end, T.nilable(T::Hash[String, Integer]))
+        end
 
         if @formula_install_ranks.present?
           last = @formula_install_ranks.each_value.max.to_i + 1
@@ -236,8 +236,47 @@ module Homebrew
 
         formula = Formulary.factory(formula_name)
 
-        source_dependents, bottled_dependents, testable_dependents =
-          dependents_for_formula(formula, formula_name, args:)
+        info_header "Determining dependents..."
+
+        dependents = dependent_pairs_for_formula(formula_name, args:)
+        if (filter = @formulae_dependents_filter)
+          dependents = dependents.select do |dependent, _|
+            filter.include?(dependent.name) || filter.include?(dependent.full_name)
+          end
+        end
+        dependents.reject! { |dependent, _| @tested_dependents.include?(dependent.full_name) }
+
+        # Split into dependents that we could potentially be building from source and those
+        # we should not. The criteria is that a dependent must have bottled dependencies and
+        # the `--build-dependents-from-source` flag was passed. Total source build dependents
+        # are limited per formula per shard to avoid overly long CI runtime.
+        source_dependents = []
+        if args.build_dependents_from_source?
+          source_dependents, dependents = split_source_dependents(dependents)
+        end
+
+        # From the non-source list, get rid of any dependents we are only a build dependency to
+        dependents.select! do |_, deps|
+          deps.reject { |d| d.build? && !d.test? }
+              .map(&:to_formula)
+              .include?(formula)
+        end
+
+        dependents = dependents.transpose.first.to_a
+        source_dependents = source_dependents.transpose.first.to_a
+
+        testable_dependents = source_dependents.select(&:test_defined?)
+        bottled_dependents = dependents.select { |dep| bottled?(dep) }
+        testable_dependents += bottled_dependents.select(&:test_defined?)
+
+        info_header "Source dependents:"
+        puts source_dependents
+
+        info_header "Bottled dependents:"
+        puts bottled_dependents
+
+        info_header "Testable dependents:"
+        puts testable_dependents
 
         return if source_dependents.blank? && bottled_dependents.blank? && testable_dependents.blank?
 
@@ -284,56 +323,6 @@ module Homebrew
         end
 
         @tested_dependents |= (source_dependents + bottled_dependents).map(&:full_name)
-      end
-
-      sig {
-        params(formula: Formula, formula_name: String, args: Homebrew::Cmd::TestBotCmd::Args)
-          .returns([T::Array[Formula], T::Array[Formula], T::Array[Formula]])
-      }
-      def dependents_for_formula(formula, formula_name, args:)
-        info_header "Determining dependents..."
-
-        dependents = dependent_pairs_for_formula(formula_name, args:)
-        if (filter = @formulae_dependents_filter)
-          dependents = dependents.select do |dependent, _|
-            filter.include?(dependent.name) || filter.include?(dependent.full_name)
-          end
-        end
-        dependents.reject! { |dependent, _| @tested_dependents.include?(dependent.full_name) }
-
-        # Split into dependents that we could potentially be building from source and those
-        # we should not. The criteria is that a dependent must have bottled dependencies and
-        # the `--build-dependents-from-source` flag was passed. Total source build dependents
-        # are limited per formula per shard to avoid overly long CI runtime.
-        source_dependents = []
-        if args.build_dependents_from_source?
-          source_dependents, dependents = split_source_dependents(dependents)
-        end
-
-        # From the non-source list, get rid of any dependents we are only a build dependency to
-        dependents.select! do |_, deps|
-          deps.reject { |d| d.build? && !d.test? }
-              .map(&:to_formula)
-              .include?(formula)
-        end
-
-        dependents = dependents.transpose.first.to_a
-        source_dependents = source_dependents.transpose.first.to_a
-
-        testable_dependents = source_dependents.select(&:test_defined?)
-        bottled_dependents = dependents.select { |dep| bottled?(dep) }
-        testable_dependents += bottled_dependents.select(&:test_defined?)
-
-        info_header "Source dependents:"
-        puts source_dependents
-
-        info_header "Bottled dependents:"
-        puts bottled_dependents
-
-        info_header "Testable dependents:"
-        puts testable_dependents
-
-        [source_dependents, bottled_dependents, testable_dependents]
       end
 
       sig {
@@ -404,7 +393,7 @@ module Homebrew
         end
 
         if dependent.deprecated? || dependent.disabled?
-          verb = dependent.deprecated? ? :deprecated : :disabled
+          verb = dependent.disabled? ? :disabled : :deprecated
           skipped dependent.name, "#{dependent.full_name} has been #{verb}!"
           return
         end

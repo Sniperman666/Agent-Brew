@@ -117,7 +117,12 @@ module Homebrew
 
             os_arch_combinations.each do |os, arch|
               SimulateSystem.with(os:, arch:) do
-                formula = Formulary.factory(ref, args.HEAD? ? :head : :stable)
+                spec = args.HEAD? ? :head : :stable
+                formula = if ref.is_a?(Pathname)
+                  Formulary.from_path(ref, spec)
+                else
+                  Formulary.factory(ref, spec)
+                end
 
                 formula.print_tap_action verb: "Fetching"
 
@@ -166,6 +171,8 @@ module Homebrew
 
                 next if fetched_bottle
 
+                formula = Homebrew::API::Formula.source_download_formula(formula) if formula.loaded_from_api?
+
                 if (resource = formula.resource)
                   download_queue.enqueue(resource)
                 end
@@ -190,8 +197,6 @@ module Homebrew
 
       sig { params(cask: Cask::Cask).returns(T::Array[Cask::Download]) }
       def cask_downloads(cask)
-        ref = cask.reloadable_ref
-
         if args.all_platforms? && cask.loaded_from_api?
           opoo "Cask #{cask} was loaded from the API; cannot fetch all operating system and " \
                "architecture variants. Set `HOMEBREW_NO_INSTALL_FROM_API=1` to fetch them all."
@@ -200,7 +205,15 @@ module Homebrew
         # With `--all-platforms`, a cask without `on_system` blocks resolves
         # identically everywhere, so one combination covers the whole matrix.
         cask_combinations = args.os_arch_combinations
-        cask_combinations = cask_combinations.first(1) if args.all_platforms? && !cask.on_system_blocks_exist?
+
+        if args.all_platforms? && !cask.on_system_blocks_exist?
+          supports_all_platforms = cask_combinations.all? do |os, arch|
+            tag = Utils::Bottles::Tag.from_arg(nil, os:, arch:)
+            cask.platform_supported?(tag)
+          end
+
+          cask_combinations = cask_combinations.first(1) if supports_all_platforms
+        end
 
         downloads = T.let([], T::Array[Cask::Download])
         enqueued_urls = Set.new
@@ -208,7 +221,7 @@ module Homebrew
         cask_combinations.each do |os, arch|
           SimulateSystem.with(os:, arch:) do
             loaded_cask = begin
-              Cask::CaskLoader.load(ref)
+              cask.refresh_copy
             rescue Cask::CaskInvalidError, Cask::CaskUnreadableError
               raise unless cask.on_system_blocks_exist?
             end
@@ -223,11 +236,10 @@ module Homebrew
             languages.each do |language|
               localized_cask = loaded_cask
               if language
-                # Reload per language: `Cask::Download` reads `sha256`/`url`
+                # Copy per language: `Cask::Download` reads `sha256`/`url`
                 # lazily, so each download needs its own cask instance.
-                localized_cask = Cask::CaskLoader.load(ref)
-                localized_cask.config = localized_cask.config.merge(
-                  Cask::Config.new(explicit: { languages: [language] }),
+                localized_cask = loaded_cask.refresh_copy(
+                  config: loaded_cask.config.merge(Cask::Config.new(explicit: { languages: [language] })),
                 )
               end
 
@@ -261,7 +273,7 @@ module Homebrew
           next Dependable::PRUNE if dependency.test? && !dependency.build?
         end.map(&:to_formula).reject(&:any_version_installed?)
         if missing_dependencies.present?
-          opoo <<~EOS
+          odebug <<~EOS
             Not running #{formula.full_name}'s `fetch` as these dependencies are not installed:
               #{missing_dependencies.map(&:full_name).join(", ")}
             Install them first with:
@@ -378,7 +390,7 @@ module Homebrew
       }
       def api_fetch_names(regex:, capture:, named:, aliases:, renames:)
         requested_names = args.named.downcased_unique_named
-        names = T.let(requested_names.filter_map do |requested_name|
+        names = requested_names.filter_map do |requested_name|
           name = requested_name[regex, capture]
           next if name.blank?
 
@@ -388,22 +400,16 @@ module Homebrew
           next unless named.call(name)
 
           name
-        end, T::Array[String])
+        end
         return if names.length != requested_names.length
 
         names
       end
 
-      sig { returns(Integer) }
-      def retries
-        @retries ||= T.let(args.retry? ? FETCH_MAX_TRIES : 1, T.nilable(Integer))
-      end
-
       sig { returns(DownloadQueue) }
       def download_queue
-        @download_queue ||= T.let(begin
-          DownloadQueue.new(retries:, force: args.force?)
-        end, T.nilable(DownloadQueue))
+        retries = args.retry? ? FETCH_MAX_TRIES : 1
+        @download_queue ||= T.let(DownloadQueue.new(retries:, force: args.force?), T.nilable(DownloadQueue))
       end
     end
   end

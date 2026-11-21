@@ -160,7 +160,7 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
         end
       RUBY
       CoreCaskTap.instance.clear_cache
-      InstallHelper.stub_cask_installation(Cask::CaskLoader.load(dir/"local-upgrade-test.rb"))
+      InstallHelper.stub_cask_installation(Cask::CaskLoader.from_path(dir/"local-upgrade-test.rb"))
       old_cask_download = HOMEBREW_CACHE/"Cask/local-upgrade-test--1.0"
       old_cask_download.dirname.mkpath
       old_cask_download.write("cached")
@@ -336,7 +336,7 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
   end
 
   it "warns once for a named cask that is already up-to-date", :cask do
-    InstallHelper.stub_cask_installation(Cask::CaskLoader.load(cask_path("local-caffeine")))
+    InstallHelper.stub_cask_installation(Cask::CaskLoader.from_path(cask_path("local-caffeine")))
 
     warning = "Warning: Not upgrading local-caffeine, the latest version is already installed\n"
     expect { described_class.new(["--cask", "local-caffeine"]).run }
@@ -375,7 +375,7 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
     test_each([[], ["--yes"], ["--dry-run"]]) do |flags|
       it "lists pinned cask versions once with #{flags.presence || "default options"}" do
         %w[local-caffeine local-transmission-zip].each do |token|
-          InstallHelper.stub_cask_installation(Cask::CaskLoader.load(cask_path("outdated/#{token}")))
+          InstallHelper.stub_cask_installation(Cask::CaskLoader.from_path(cask_path("outdated/#{token}")))
           Cask::CaskLoader.load(token).pin
         end
         allow(Homebrew::Cleanup).to receive(:periodic_clean!)
@@ -390,6 +390,20 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
           EOS
       ensure
         %w[local-caffeine local-transmission-zip].each { |token| Cask::CaskLoader.load(token).unpin }
+      end
+
+      it "lists a named pinned cask's version with #{flags.presence || "default options"}" do
+        InstallHelper.stub_cask_installation(Cask::CaskLoader.from_path(cask_path("outdated/local-caffeine")))
+        Cask::CaskLoader.load("local-caffeine").pin
+
+        expect { described_class.new(["--cask", "local-caffeine", *flags]).run }
+          .to output("Error: Not upgrading 1 pinned package:\n").to_stderr
+          .and output(<<~EOS).to_stdout
+            ==> 1 Pinned cask
+            local-caffeine 1.2.2 -> 1.2.3
+          EOS
+      ensure
+        Cask::CaskLoader.load("local-caffeine").unpin
       end
     end
   end
@@ -511,14 +525,14 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
   end
 
   it "upgrades a named cask installed below --minimum-version", :cask do
-    InstallHelper.stub_cask_installation(Cask::CaskLoader.load(cask_path("outdated/local-caffeine")))
+    InstallHelper.stub_cask_installation(Cask::CaskLoader.from_path(cask_path("outdated/local-caffeine")))
 
     expect { described_class.new(["--cask", "local-caffeine", "--minimum-version=1.2.3", "--dry-run"]).run }
       .to output(/local-caffeine 1\.2\.2 -> 1\.2\.3/).to_stdout
   end
 
   it "does not upgrade a named cask installed at --minimum-version", :cask do
-    InstallHelper.stub_cask_installation(Cask::CaskLoader.load(cask_path("local-caffeine")))
+    InstallHelper.stub_cask_installation(Cask::CaskLoader.from_path(cask_path("local-caffeine")))
 
     expect { described_class.new(["--cask", "local-caffeine", "--minimum-version=1.2.3", "--dry-run"]).run }
       .to not_to_output(/Would upgrade/).to_stdout
@@ -781,20 +795,82 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
     end
   end
 
-  it "prints formula download sizes in dry-run upgrade summaries" do
+  it "lists bottle sizes and source builds in the dry-run plan" do
     cmd = described_class.new(["--dry-run"])
     formula = formula("testball") do
       T.bind(self, T.class_of(Formula))
       url "https://brew.sh/testball-0.2"
     end
-    bottle = instance_double(Bottle, fetch_tab: nil, bottle_size: 500)
-    keg = instance_double(Keg, version: PkgVersion.parse("0.1"), disk_usage: 1000)
+    bottled_dependency = formula("bottled-dependency") do
+      T.bind(self, T.class_of(Formula))
+      url "https://brew.sh/bottled-dependency-1.0"
+    end
+    source_dependency = formula("source-dependency") do
+      T.bind(self, T.class_of(Formula))
+      url "https://brew.sh/source-dependency-1.0"
+    end
+    old_keg = HOMEBREW_CELLAR/"testball/0.1"
+    old_keg.mkpath
+    allow(formula).to receive_messages(optlinked?: true, opt_prefix: old_keg,
+                                       bottle: instance_double(Bottle, fetch_tab: nil, bottle_size: 500))
+    allow(bottled_dependency).to receive(:bottle).and_return(instance_double(Bottle, compatible_locations?: true))
+    installer = FormulaInstaller.new(formula)
+    allow(installer).to receive_messages(
+      pour_bottle?:         true,
+      compute_dependencies: [bottled_dependency, source_dependency].map do |dependency|
+        instance_double(Dependency, to_formula: dependency)
+      end,
+    )
+    allow(cmd).to receive(:formulae_upgrade_context).and_return(
+      Homebrew::Cmd::UpgradeCmd::FormulaeUpgradeContext.new(
+        formulae_to_install: [formula],
+        formulae_installer:  [installer],
+        dependants:          Homebrew::Upgrade::Dependents.new(upgradeable: [], pinned: [], skipped: []),
+      ),
+    )
 
-    allow(formula).to receive_messages(optlinked?: true, opt_prefix: HOMEBREW_PREFIX/"opt/testball", bottle:)
-    allow(Keg).to receive(:new).with(HOMEBREW_PREFIX/"opt/testball").and_return(keg)
+    expect do
+      cmd.upgrade_outdated_formulae!([])
+      cmd.show_final_upgrade_summary
+    end.to output(<<~EOS).to_stdout
+      ==> Would install 2 dependencies:
+      bottled-dependency  1.0
+      source-dependency   1.0
+      ==> Would upgrade 1 outdated package
+      testball 0.1 -> 0.2 (500B)
+      ==> 1 homebrew/core formula that would build from source
+      source-dependency
+    EOS
+  end
 
-    expect(cmd.formula_version_changes([formula], include_sizes: true))
-      .to eq([version_change("testball", "0.1", "0.2", size: "500B")])
+  test_each([[], ["testball"]]) do |named|
+    it "keeps the dry-run plan when dependencies cannot be computed with #{named.presence || "no names"}" do
+      cmd = described_class.new(["--dry-run", *named])
+      formula = formula("testball") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/testball-0.2"
+      end
+      old_keg = HOMEBREW_CELLAR/"testball/0.1"
+      old_keg.mkpath
+      allow(formula).to receive_messages(optlinked?: true, opt_prefix: old_keg)
+      installer = FormulaInstaller.new(formula)
+      allow(installer).to receive(:compute_dependencies).and_raise(UnsatisfiedRequirements.new([]))
+      allow(cmd).to receive(:formulae_upgrade_context).and_return(
+        Homebrew::Cmd::UpgradeCmd::FormulaeUpgradeContext.new(
+          formulae_to_install: [formula],
+          formulae_installer:  [installer],
+          dependants:          Homebrew::Upgrade::Dependents.new(upgradeable: [], pinned: [], skipped: []),
+        ),
+      )
+
+      expect do
+        cmd.upgrade_outdated_formulae!([])
+        cmd.show_final_upgrade_summary
+      end
+        .to output("==> Would upgrade 1 #{"requested " if named.any?}outdated package\n" \
+                   "testball 0.1 -> 0.2\n").to_stdout
+        .and output("Error: testball: Unsatisfied requirements failed this build.\n").to_stderr
+    end
   end
 
   it "omits formula download sizes in dry-run source build upgrade summaries" do
@@ -1515,7 +1591,7 @@ RSpec.describe Homebrew::Cmd::UpgradeCmd do
   end
 
   it "does not print removed caveats method errors for installed casks", :cask do
-    cask = Cask::CaskLoader.load(cask_path("local-caffeine"))
+    cask = Cask::CaskLoader.from_path(cask_path("local-caffeine"))
     installer = InstallHelper.install_with_caskfile(cask)
     installed_caskfile = installer.metadata_subdir/"#{cask.token}.json"
     expect(installed_caskfile).to exist

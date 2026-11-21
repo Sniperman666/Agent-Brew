@@ -10,18 +10,14 @@ module Homebrew
   module Aliases
     extend Utils::Output::Mixin
 
-    # Lazily computed to avoid a load-time cycle: `Commands.internal_commands`
-    # requires every `cmd/*.rb`, including `cmd/alias.rb`, which itself
-    # requires this file.
+    @reserved = T.let(nil, T.nilable(T::Array[String]))
+
     sig { returns(T::Array[String]) }
     def self.reserved
-      @reserved ||= T.let(
-        (Commands.internal_commands +
-         Commands.internal_developer_commands +
-         Commands.internal_commands_aliases +
-         %w[alias unalias]).freeze,
-        T.nilable(T::Array[String]),
-      )
+      @reserved ||= (Commands.internal_commands +
+       Commands.internal_developer_commands +
+       Commands.internal_commands_aliases +
+       %w[alias unalias]).freeze
     end
 
     sig { void }

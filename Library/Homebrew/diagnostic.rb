@@ -29,6 +29,39 @@ module Homebrew
       @support_tiers ||= T.let([], T.nilable(T::Array[T.any(Integer, Symbol)]))
     end
 
+    sig { params(formula: Formula, build_options: T::Array[String]).returns(T.nilable(Finding)) }
+    def self.formula_build_finding(formula, build_options: [])
+      reason = if formula.head? || build_options.include?("--HEAD")
+        "was built from an unstable upstream --HEAD"
+      elsif formula.disabled?
+        "is disabled"
+      elsif formula.deprecated?
+        "is deprecated"
+      elsif (build_options.intersect?(%w[--build-bottle --build-from-source]) &&
+             build_options.exclude?("HOMEBREW_DEVELOPER=1")) ||
+            build_options.any? { |flag| flag.start_with?("--cc=") }
+        "was built from source with non-default build options"
+      end
+      Finding.new("#{formula.name}'s formula #{reason}.", tier: 3) if reason
+    end
+
+    # Include host checks for commands that have not run preinstall diagnostics.
+    sig { params(formula: T.nilable(Formula), build_options: T::Array[String]).returns(T.any(Integer, Symbol)) }
+    def self.support_tier(formula: nil, build_options: [])
+      checks = Checks.new
+      configuration_checks = formula ? checks.build_error_checks : checks.supported_configuration_checks
+      tiers = configuration_checks.flat_map do |check|
+        Array(checks.public_send(check)).map(&:tier)
+      end
+      if formula
+        finding = formula_build_finding(formula, build_options:)
+        tiers << finding.tier if finding
+      else
+        tiers.concat(support_tiers)
+      end
+      Finding.support_tier(tiers)
+    end
+
     sig { void }
     def self.report_support_tier
       message = Finding.support_tier_message(tier: Finding.support_tier(support_tiers))
@@ -38,26 +71,31 @@ module Homebrew
 
     at_exit { Homebrew::Diagnostic.report_support_tier }
 
-    sig { params(type: Symbol, fatal: T::Boolean).void }
+    sig { params(type: Symbol, fatal: T::Boolean).returns(T::Array[T.any(Integer, Symbol)]) }
     def self.checks(type, fatal: true)
       checks = Checks.new
-      failed = T.let(false, T::Boolean)
+      tiers = []
       checks.public_send(type).each do |check|
         Array(checks.public_send(check)).each do |finding|
-          support_tiers << finding.tier
+          tiers << finding.tier
           if fatal
-            failed = true
             ofail finding.to_s
           else
             opoo finding.to_s
+            # Commands that continue after a failed build print their own blank line.
+            $stderr.puts if type != :build_error_checks && finding.to_s.include?("\n")
           end
         end
       end
-      exit 1 if failed && fatal
+      support_tiers.concat(tiers)
+      exit 1 if fatal && tiers.any?
+
+      tiers
     end
 
     # Diagnostic checks.
-    class Checks
+    # Keep the diagnostic check catalogue with its shared path and environment state.
+    class Checks # rubocop:disable Metrics/ClassLength
       include SystemCommand::Mixin
       include Utils::Output::Mixin
 
@@ -103,9 +141,9 @@ module Homebrew
         "<NONE>"
       end
 
-      sig { params(args: T.anything).void }
-      def add_info(*args)
-        ohai(*args) if @verbose
+      sig { params(title: String, info: T.anything).void }
+      def add_info(title, info)
+        ohai(title, info) if @verbose
       end
 
       sig { params(version: MacOSVersion, intel: T::Boolean).returns(T.nilable(String)) }
@@ -197,7 +235,7 @@ module Homebrew
       def supported_configuration_checks
         %w[
           check_homebrew_prefix
-          check_for_nix_homebrew
+          check_for_third_party_homebrew
         ].freeze
       end
 
@@ -495,7 +533,7 @@ module Homebrew
       def check_for_broken_symlinks
         broken_symlinks = []
 
-        Keg.must_exist_subdirectories.each do |d|
+        Keg.prefix_subdirectories.each do |d|
           next unless d.directory?
 
           d.find do |path|
@@ -758,6 +796,26 @@ module Homebrew
         end
       end
 
+      # odeprecated "Remove this check when the minimum curl is 7.55 at the next major/minor release."
+      sig { returns(T.nilable(Finding)) }
+      def check_github_api_tokens
+        return if Homebrew::EnvConfig.github_api_token.blank?
+
+        require "utils/curl"
+
+        minimum_version = HOMEBREW_CURL_HEADER_FILE_MIN_VERSION
+        return if Utils::Curl.curl_version >= Version.new(minimum_version)
+
+        Finding.new(
+          <<~EOS,
+            GitHub API tokens are set, but curl #{Utils::Curl.curl_version} is older than #{minimum_version}.
+            Homebrew does not pass these tokens to curl. Requests use unauthenticated
+            rate limits and cannot access private repositories or write to GitHub.
+          EOS
+          remediation: "Upgrade curl to #{minimum_version} or newer to use GitHub API tokens.",
+        )
+      end
+
       sig { returns(T.nilable(Finding)) }
       def check_git_version
         minimum_version = ENV.fetch("HOMEBREW_MINIMUM_GIT_VERSION")
@@ -920,16 +978,10 @@ module Homebrew
       end
 
       sig { returns(T.nilable(Finding)) }
-      def check_for_nix_homebrew
-        return unless OS.nix_managed_homebrew?
+      def check_for_third_party_homebrew
+        return unless (provider = OS.third_party_homebrew)
 
-        Finding.new(
-          <<~EOS,
-            Your Homebrew installation is managed by Nix.
-            Homebrew does not support Nix-managed installations.
-          EOS
-          tier: 3,
-        )
+        Finding.new(provider.diagnostic, tier: provider.tier)
       end
 
       sig { returns(T.nilable(Finding)) }
@@ -1183,7 +1235,7 @@ module Homebrew
         missing = Homebrew::Missing.deps(Formula.installed, Cask::Caskroom.casks)
         return if missing.empty?
 
-        commands = ["brew install #{missing.values.flatten.uniq.sort * " "}"]
+        commands = Homebrew::Missing.install_commands(missing)
         Finding.new(
           append_indented_list(missing.map { |name, deps| Homebrew::Missing.format_deps(name, deps) }, <<~EOS),
             Some installed formulae or casks are missing dependencies:
@@ -1201,30 +1253,55 @@ module Homebrew
       def check_deprecated_disabled
         return unless HOMEBREW_CELLAR.exist?
 
-        deprecated_or_disabled = Formula.installed.select { |f| f.deprecated? || f.disabled? }
+        installed_formulae = Formula.installed
+        deprecated_or_disabled = installed_formulae.select do |f|
+          (f.deprecated? || f.disabled?) &&
+            f.installed_kegs.none? { |keg| keg.name == f.name && keg.deleted_formula? }
+        end
         return if deprecated_or_disabled.empty?
+
+        installed_dependency_names = installed_formula_dependency_names(installed_formulae)
+        dependency_formulae, replacement_formulae = deprecated_or_disabled.partition do |formula|
+          tab = formula.any_installed_keg&.tab
+          tab && installed_as_dependency?(tab) &&
+            installed_dependency_names.intersect?(formula.possible_names)
+        end
+
+        remediation = []
+        if replacement_formulae.present?
+          remediation << append_indented_list(replacement_formulae.sort_by(&:full_name).uniq, <<~EOS)
+            You should find replacements for the following formulae:
+
+          EOS
+        end
+        if dependency_formulae.present?
+          dependency_names = dependency_formulae.each_with_object({}) do |formula, names|
+            formula.possible_names.each { |name| names[name] = formula.full_name }
+          end
+          remediation << append_indented_list(dependency_formulae.map(&:full_name).sort.uniq, <<~EOS)
+            The following formulae are installed as dependencies:
+
+          EOS
+          remediation << formula_dependency_upgrade_guidance(dependency_names, installed_formulae:)
+        end
 
         Finding.new(
           "Some installed formulae are deprecated or disabled.",
           affects:     deprecated_or_disabled.map(&:full_name),
-          remediation: append_indented_list(deprecated_or_disabled.sort_by(&:full_name).uniq, <<~EOS),
-            You should find replacements for the following formulae:
-
-          EOS
+          remediation: remediation.join("\n"),
         )
       end
 
       sig { returns(T.nilable(Finding)) }
       def check_cask_deprecated_disabled
         casks = Cask::Caskroom.casks
-        deprecated_or_disabled = casks.select(&:deprecated?)
-        deprecated_or_disabled += casks.select(&:disabled?)
+        deprecated_or_disabled = casks.select { |cask| cask.deprecated? || cask.disabled? }
         return if deprecated_or_disabled.empty?
 
         Finding.new(
           "Some installed casks are deprecated or disabled.",
           affects:     deprecated_or_disabled.map(&:token),
-          remediation: append_indented_list(deprecated_or_disabled.sort_by(&:token).uniq, <<~EOS),
+          remediation: append_indented_list(deprecated_or_disabled.sort_by(&:token), <<~EOS),
             You should find replacements for the following casks:
 
           EOS
@@ -1343,7 +1420,7 @@ module Homebrew
           next true if (HOMEBREW_LINKED_KEGS/rack.basename).directory?
 
           begin
-            Formulary.from_rack(rack).keg_only?
+            Keg.from_rack(rack)&.deleted_formula? || Formulary.from_rack(rack).keg_only?
           rescue Homebrew::UntrustedTapError
             true
           rescue FormulaUnavailableError, TapFormulaAmbiguityError
@@ -1441,42 +1518,66 @@ module Homebrew
 
       sig { returns(T.nilable(Finding)) }
       def check_deleted_formula
-        kegs = Keg.all
+        newest_kegs_first = Keg.all.select(&:deleted_formula?).sort_by(&:scheme_and_version).reverse
+        kegs_with_a_tap, kegs_without_a_tap = newest_kegs_first.partition { |keg| keg.tab.tap }
+        deleted_kegs = (kegs_with_a_tap + kegs_without_a_tap).uniq(&:name)
 
-        deleted_formulae = kegs.filter_map do |keg|
-          tap = keg.tab.tap
-          tap_keg_name = tap ? "#{tap}/#{keg.name}" : keg.name
+        return if deleted_kegs.blank?
 
-          loadable = [
-            Formulary::FromAPILoader,
-            Formulary::FromTapLoader,
-            Formulary::FromNameLoader,
-          ].any? do |loader_class|
-            loader = begin
-              loader_class.try_new(tap_keg_name, warn: false)
-            rescue TapFormulaAmbiguityError => e
-              e.loaders.first
-            end
-
-            loader.instance_of?(Formulary::FromTapLoader) ? loader.path.exist? : loader.present?
+        kegs_by_tap = deleted_kegs.group_by { |keg| keg.tab.tap }
+        official_taps, other_taps = kegs_by_tap.keys.sort_by(&:to_s).partition { |tap| tap&.official? }
+        potential_dependency_kegs = deleted_kegs.select { |keg| installed_as_dependency?(keg.tab) }
+        installed_formulae = Formula.installed if potential_dependency_kegs.present?
+        installed_dependency_names = installed_formula_dependency_names(installed_formulae || [])
+        dependency_keg_names = potential_dependency_kegs.map(&:name) & installed_dependency_names.to_a
+        dependency_kegs, direct_kegs = deleted_kegs.partition { |keg| dependency_keg_names.include?(keg.name) }
+        direct_groups_by_type = { deleted: [], untapped: [], no_tap: [] }
+        dependency_groups_by_type = { deleted: [], untapped: [], no_tap: [] }
+        (official_taps + other_taps).each do |tap|
+          type, header = if tap.nil?
+            [:no_tap, "No tap recorded (possibly installed manually):\n"]
+          elsif tap.core_tap? || tap.installed? ||
+                (tap.official? && DEPRECATED_OFFICIAL_TAPS.include?(tap.repository))
+            [:deleted, "Deleted from #{tap}:\n"]
+          else
+            [:untapped, "From untapped #{tap}:\n"]
           end
 
-          keg.name unless loadable
-        end.uniq
+          direct, dependencies = kegs_by_tap.fetch(tap).partition do |keg|
+            direct_kegs.include?(keg)
+          end
+          if direct.present?
+            direct_groups_by_type.fetch(type) << append_indented_list(direct.map(&:name).sort,
+                                                                      header)
+          end
+          if dependencies.present?
+            dependency_groups_by_type.fetch(type) << append_indented_list(dependencies.map(&:name).sort,
+                                                                          header)
+          end
+        end
 
-        return if deleted_formulae.blank?
+        text = +"Some installed kegs have no formulae!\n"
+        remediation = []
+        if direct_kegs.present?
+          text << "You should find replacements for the following formulae.\n"
+          remediation << direct_groups_by_type.values.flatten.join("\n").strip
+        end
+        if dependency_kegs.present?
+          dependency_names = dependency_kegs.to_h { |keg| [keg.name, keg.name] }
+          remediation << [
+            "The following formulae are installed as dependencies:",
+            dependency_groups_by_type.values.flatten.join("\n").strip,
+            formula_dependency_upgrade_guidance(
+              dependency_names,
+              installed_formulae: installed_formulae || [],
+            ),
+          ].compact_blank.join("\n\n")
+        end
 
         Finding.new(
-          <<~EOS,
-            Some installed kegs have no formulae!
-            This means they were either deleted or installed manually.
-
-          EOS
-          affects:     deleted_formulae,
-          remediation: append_indented_list(deleted_formulae, <<~EOS),
-            You should find replacements for the following formulae:
-
-          EOS
+          text,
+          affects:     deleted_kegs.map(&:name).sort,
+          remediation: remediation.compact_blank.join("\n\n"),
         )
       end
 
@@ -1817,6 +1918,59 @@ module Homebrew
       end
 
       private
+
+      sig { params(tab: AbstractTab).returns(T::Boolean) }
+      def installed_as_dependency?(tab)
+        tab.installed_on_request_present? && !tab.installed_on_request
+      end
+
+      sig { params(formulae: T::Array[Formula]).returns(T::Set[String]) }
+      def installed_formula_dependency_names(formulae)
+        formulae.flat_map do |formula|
+          formula.runtime_dependencies.map { |dependency| Utils.name_from_full_name(dependency.name) }
+        end.to_set
+      end
+
+      sig {
+        params(dependency_names: T::Hash[String, String], installed_formulae: T::Array[Formula])
+          .returns(String)
+      }
+      def formula_dependency_upgrade_guidance(dependency_names, installed_formulae:)
+        upgradeable_dependents = T.let([], T::Array[String])
+        pinned_dependents = T.let([], T::Array[String])
+
+        installed_formulae.each do |dependent|
+          installed_dependency_names = dependent.runtime_dependencies.filter_map do |dependency|
+            dependency_names[Utils.name_from_full_name(dependency.name)]
+          end.uniq
+          next if installed_dependency_names.empty?
+
+          current_dependency_names = dependent.runtime_dependencies(read_from_tab: false, undeclared: false)
+                                              .filter_map do |dependency|
+            dependency_names[Utils.name_from_full_name(dependency.name)]
+          end
+          dependencies_still_required = installed_dependency_names & current_dependency_names
+          dependencies_to_drop = installed_dependency_names - dependencies_still_required
+
+          next if dependencies_to_drop.empty? || !dependent.outdated?
+
+          destination = dependent.pinned? ? pinned_dependents : upgradeable_dependents
+          destination << dependent.full_name
+        end
+
+        guidance = []
+        if upgradeable_dependents.present? || pinned_dependents.present?
+          commands = []
+          commands << "brew unpin #{pinned_dependents.uniq.sort.join(" ")}" if pinned_dependents.present?
+          commands << "brew upgrade #{(upgradeable_dependents + pinned_dependents).uniq.sort.join(" ")}"
+          guidance << [
+            "To stop the listed dependents from requiring the formulae above, run:",
+            commands.map { |command| "  #{command}" }.join("\n"),
+          ].join("\n")
+        end
+
+        guidance.join("\n\n")
+      end
 
       sig { params(path: String).returns(Finding::Remediation) }
       def path_remediation(path = "#{HOMEBREW_PREFIX}/bin")

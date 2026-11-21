@@ -94,14 +94,12 @@ class Requirement
     satisfy = self.class.satisfy
     return true unless satisfy
 
-    @satisfied_result = T.let(
-      satisfy.yielder(env:, cc:, build_bottle:, bottle_arch:) do |p|
-        raise ArgumentError, "#{self.class} `satisfy` requires a block when given options" if p.nil?
+    satisfied_result = satisfy.yielder(env:, cc:, build_bottle:, bottle_arch:) do |p|
+      raise ArgumentError, "#{self.class} `satisfy` requires a block when given options" if p.nil?
 
-        instance_eval(&p)
-      end,
-      Object,
-    )
+      instance_eval(&p)
+    end
+    @satisfied_result = T.let(satisfied_result, Object)
     return false unless @satisfied_result
 
     true
@@ -114,12 +112,18 @@ class Requirement
     self.class.fatal || false
   end
 
+  # Whether the platform of a bottle tag can meet this requirement, like {Cask::Cask#platform_supported?}.
+  # {#satisfied?} only answers for the machine running `brew`, but the API is generated for every platform.
+  # True for requirements that depend on more than the platform, e.g. the installed Xcode.
+  sig { overridable.params(_bottle_tag: Utils::Bottles::Tag).returns(T::Boolean) }
+  def platform_supported?(_bottle_tag) = true
+
   sig { returns(T.nilable(Pathname)) }
   def satisfied_result_parent
     return unless @satisfied_result.is_a?(Pathname)
 
     parent = Utils::Path.resolved_path(@satisfied_result).parent
-    if parent.to_s =~ %r{^#{Regexp.escape(HOMEBREW_CELLAR)}/([\w+-.@]+)/[^/]+/(s?bin)/?$}o
+    if parent.to_s =~ %r{^#{Regexp.escape(HOMEBREW_CELLAR)}/(#{HOMEBREW_PACKAGE_NAME_REGEX.source})/[^/]+/(s?bin)/?$}o
       parent = HOMEBREW_PREFIX/"opt/#{Regexp.last_match(1)}/#{Regexp.last_match(2)}"
     end
     parent

@@ -910,7 +910,8 @@ __fish_brew_complete_arg 'contributions' -l csv -d 'Print a CSV of contributions
 __fish_brew_complete_arg 'contributions' -l debug -d 'Display any debugging information'
 __fish_brew_complete_arg 'contributions' -l from -d 'Date (ISO 8601 format) to start searching contributions. Omitting this flag searches the past year'
 __fish_brew_complete_arg 'contributions' -l help -d 'Show this message'
-__fish_brew_complete_arg 'contributions' -l maintainer-report-csv -d 'Print a CSV of Maintainer and Lead Maintainer activity criteria using fetched Git histories and GitHub\'s existing approved-review search for the Homebrew governance quarter, for example `--maintainer-report-csv=2026-2`. Alternatively, omit the value and set `--from` and `--to` for any reporting period. Also write it in the current directory as `brew-contributions-FROM-to-TO.csv`, or `brew-contributions-FROM-to-TO-USER.csv` when filtered with `--user`. Only Maintainers listed at the end of that period are included. Activity checks use the latest completed governance quarter; role recommendations use up to four full quarters of reports. Review searches return at most 100 results and other counts are capped at 500 per repository and contribution type. Repository-scoped follow-up searches ensure role activity checks remain accurate when a count is capped. Completed-period GitHub searches are cached in Homebrew\'s cache and removed by normal cache pruning. `YEAR-1` is December of the previous year through February, `YEAR-2` is March through May, `YEAR-3` is June through August and `YEAR-4` is September through November'
+__fish_brew_complete_arg 'contributions' -l maintainer-exempt -d 'GitHub usernames exempt from Maintainer inactivity removal, such as Security Team members. Lead Maintainer activity requirements still apply'
+__fish_brew_complete_arg 'contributions' -l maintainer-report-csv -d 'Print a CSV of Maintainer and Lead Maintainer activity criteria using fetched Git histories, verified GitHub approvals and issue closures for the Homebrew governance quarter, for example `--maintainer-report-csv=2026-2`. Alternatively, omit the value and set `--from` and `--to` for any reporting period. Also write it in the current directory as `brew-contributions-FROM-to-TO.csv`, or `brew-contributions-FROM-to-TO-USER.csv` when filtered with `--user`, beside a matching `.md` summary of activity in the latest completed and current quarters with each Maintainer\'s numerical gap. Only Maintainers listed at the end of that period are included. Activity checks use the latest completed governance quarter; role recommendations use up to four full quarters of reports. Counts are capped at 500 per repository and contribution type. Merge and approval checks stop once the activity thresholds are met. Historical reports using older criteria must be regenerated. Completed-period GitHub searches are cached in Homebrew\'s cache and removed by normal cache pruning. `YEAR-1` is December of the previous year through February, `YEAR-2` is March through May, `YEAR-3` is June through August and `YEAR-4` is September through November'
 __fish_brew_complete_arg 'contributions' -l organisation -d 'Specify the organisation to populate sources repositories from. Omitting this flag searches the Homebrew primary repositories'
 __fish_brew_complete_arg 'contributions' -l quarter -d 'Homebrew contributions quarter to search (1-4). Omitting this flag searches the past year. If `--from` or `--to` are set, they take precedence'
 __fish_brew_complete_arg 'contributions' -l quiet -d 'Make some output more quiet'
@@ -1236,6 +1237,14 @@ __fish_brew_complete_arg 'generate-cask-ci-matrix' -l verbose -d 'Make some outp
 __fish_brew_complete_arg 'generate-cask-ci-matrix' -a '(__fish_brew_suggest_casks_all)'
 
 
+complete -f -c brew -n 'not __fish_brew_command; and set -q HOMEBREW_DEVELOPER' -a 'generate-cask-feeds' -d 'Generate recent cask additions and updates for https://formulae.brew.sh feeds'
+__fish_brew_complete_arg 'generate-cask-feeds' -l debug -d 'Display any debugging information'
+__fish_brew_complete_arg 'generate-cask-feeds' -l help -d 'Show this message'
+__fish_brew_complete_arg 'generate-cask-feeds' -l output -d 'Write JSON to this path instead of `_data/cask_feeds.json`'
+__fish_brew_complete_arg 'generate-cask-feeds' -l quiet -d 'Make some output more quiet'
+__fish_brew_complete_arg 'generate-cask-feeds' -l verbose -d 'Make some output more verbose'
+
+
 __fish_brew_complete_cmd 'generate-cask-token' 'Generate a cask token, filename and header line for an application, following the token conventions described in the Cask Cookbook'
 __fish_brew_complete_arg 'generate-cask-token' -l debug -d 'Display any debugging information'
 __fish_brew_complete_arg 'generate-cask-token' -l help -d 'Show this message'
@@ -1254,12 +1263,8 @@ __fish_brew_complete_arg 'generate-formula-api' -l verbose -d 'Make some output 
 complete -f -c brew -n 'not __fish_brew_command; and set -q HOMEBREW_DEVELOPER' -a 'generate-formula-feeds' -d 'Generate recent formula additions and updates for https://formulae.brew.sh feeds'
 __fish_brew_complete_arg 'generate-formula-feeds' -l debug -d 'Display any debugging information'
 __fish_brew_complete_arg 'generate-formula-feeds' -l help -d 'Show this message'
-__fish_brew_complete_arg 'generate-formula-feeds' -l new-limit -d 'Maximum number of new formula entries (default: 50). Use 0 for none'
 __fish_brew_complete_arg 'generate-formula-feeds' -l output -d 'Write JSON to this path instead of `_data/formula_feeds.json`'
 __fish_brew_complete_arg 'generate-formula-feeds' -l quiet -d 'Make some output more quiet'
-__fish_brew_complete_arg 'generate-formula-feeds' -l repository -d 'Read formula history from this Git repository instead of `homebrew/core`'
-__fish_brew_complete_arg 'generate-formula-feeds' -l revision -d 'Read history ending at this revision instead of `HEAD`'
-__fish_brew_complete_arg 'generate-formula-feeds' -l updated-limit -d 'Maximum number of updated formula entries (default: 500). Use 0 for none'
 __fish_brew_complete_arg 'generate-formula-feeds' -l verbose -d 'Make some output more verbose'
 
 
@@ -1340,7 +1345,7 @@ __fish_brew_complete_arg 'install' -l HEAD -d 'If formula defines it, install th
 __fish_brew_complete_arg 'install' -l adopt -d 'Adopt existing artifacts in the destination that are identical to those being installed. Cannot be combined with `--force`'
 __fish_brew_complete_arg 'install' -l appdir -d 'Target location for Applications (default: `/Applications`)'
 __fish_brew_complete_arg 'install' -l appimagedir -d 'Target location for AppImages (default: `~/Applications`)'
-__fish_brew_complete_arg 'install' -l as-dependency -d 'Install but mark as installed as a dependency and not installed on request'
+__fish_brew_complete_arg 'install' -l as-dependency -d 'Install formula or cask as a dependency without marking it as installed on request. Previously requested packages retain their status'
 __fish_brew_complete_arg 'install' -l audio-unit-plugindir -d 'Target location for Audio Unit Plugins (default: `~/Library/Audio/Plug-Ins/Components`)'
 __fish_brew_complete_arg 'install' -l binaries -d 'Disable/enable linking of helper executables (default: enabled)'
 __fish_brew_complete_arg 'install' -l bottle-arch -d 'Optimise bottles for the specified architecture rather than the oldest architecture supported by the version of macOS the bottles are built on'
@@ -1567,7 +1572,7 @@ __fish_brew_complete_arg 'outdated' -l greedy -d 'Also include outdated casks wi
 __fish_brew_complete_arg 'outdated' -l greedy-auto-updates -d 'Also include outdated `auto_updates true` casks that would otherwise be skipped'
 __fish_brew_complete_arg 'outdated' -l greedy-latest -d 'Also include outdated casks including those with `version :latest`'
 __fish_brew_complete_arg 'outdated' -l help -d 'Show this message'
-__fish_brew_complete_arg 'outdated' -l json -d 'Print output in JSON format. There are two versions: `v1` and `v2`. `v1` is deprecated and is currently the default if no version is specified. `v2` prints outdated formulae and casks'
+__fish_brew_complete_arg 'outdated' -l json -d 'Print outdated formulae and casks in JSON format. The default and only supported version is `v2`'
 __fish_brew_complete_arg 'outdated' -l minimum-version -d 'Only list a named formula or cask with an installed version below the given minimum version'
 __fish_brew_complete_arg 'outdated' -l quiet -d 'List only the names of outdated kegs (takes precedence over `--verbose`)'
 __fish_brew_complete_arg 'outdated' -l severity -d 'Only select findings at or above `low`, `medium`, `high` or `critical`'
@@ -2128,6 +2133,7 @@ __fish_brew_complete_arg 'unbottled' -a '(__fish_brew_suggest_formulae_all)'
 __fish_brew_complete_cmd 'uninstall' 'Uninstall a formula or cask'
 __fish_brew_complete_arg 'uninstall' -l cask -d 'Treat all named arguments as casks'
 __fish_brew_complete_arg 'uninstall' -l debug -d 'Display any debugging information'
+__fish_brew_complete_arg 'uninstall' -l dry-run -d 'Show what would be uninstalled and autoremoved, but do not actually remove anything'
 __fish_brew_complete_arg 'uninstall' -l force -d 'Delete all installed versions of formula. Uninstall even if cask is not installed, overwrite existing files and ignore errors when removing files'
 __fish_brew_complete_arg 'uninstall' -l formula -d 'Treat all named arguments as formulae'
 __fish_brew_complete_arg 'uninstall' -l help -d 'Show this message'
@@ -2277,7 +2283,7 @@ __fish_brew_complete_arg 'update-reset' -l quiet -d 'Make some output more quiet
 __fish_brew_complete_arg 'update-reset' -l verbose -d 'Make some output more verbose'
 
 
-complete -f -c brew -n 'not __fish_brew_command; and set -q HOMEBREW_DEVELOPER' -a 'update-sponsors' -d 'Update the list of GitHub Sponsors in the `Homebrew/brew` README'
+complete -f -c brew -n 'not __fish_brew_command; and set -q HOMEBREW_DEVELOPER' -a 'update-sponsors' -d 'Update the list of sponsors in the `Homebrew/brew` README'
 __fish_brew_complete_arg 'update-sponsors' -l debug -d 'Display any debugging information'
 __fish_brew_complete_arg 'update-sponsors' -l help -d 'Show this message'
 __fish_brew_complete_arg 'update-sponsors' -l quiet -d 'Make some output more quiet'

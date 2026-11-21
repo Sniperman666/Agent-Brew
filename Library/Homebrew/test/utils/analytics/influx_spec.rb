@@ -49,7 +49,223 @@ RSpec.describe Utils::Analytics::Influx do
     end
   end
 
+  describe "#package_renames" do
+    it "does not load tap metadata for non-package dimensions" do
+      allow(Tap).to receive(:all).and_raise("Unexpected tap metadata read")
+
+      expect(described_class.new.package_renames("env_config")).to eq({})
+    end
+
+    it "qualifies renames and short migration destinations from official taps" do
+      tap = Tap.fetch("homebrew/old")
+      allow(Tap).to receive(:all).and_return([tap, Tap.fetch("user/tap")])
+      allow(tap).to receive_messages(formula_renames: { "old" => "new" },
+                                     tap_migrations:  { "moved" => "homebrew/core", "renamed" => "user/tap/new" })
+      allow(Tap.fetch("user/tap")).to receive(:tap_migrations).and_raise("Unexpected third-party metadata read")
+
+      expect(described_class.new.package_renames(:formula)).to eq(
+        "homebrew/old/old"     => "homebrew/old/new",
+        "homebrew/old/moved"   => "homebrew/core/moved",
+        "homebrew/old/renamed" => "user/tap/new",
+      )
+    end
+  end
+
   describe "#query" do
+    it "queries package analytics without preloaded tap classes" do
+      ENV.delete("HOMEBREW_NO_ANALYTICS")
+      ENV.delete("HOMEBREW_NO_INSTALL_FROM_API")
+      ENV["HOMEBREW_INFLUXDB_TOKEN"] = "token"
+      stdout, stderr, status = Open3.capture3(
+        *HOMEBREW_RUBY_EXEC_ARGS, "-I", HOMEBREW_LIBRARY_PATH, "-rglobal", "-e", <<~RUBY
+          require "api"
+          require "utils/analytics/influx"
+
+          module Homebrew::API
+            def self.formula_renames = { "old-name" => "new-name" }
+            def self.cask_renames = { "old-name" => "new-name" }
+            def self.formula_tap_migrations = {}
+            def self.cask_tap_migrations = {}
+          end
+
+          influx = Utils::Analytics::Influx.new
+          def influx.each_influx_record(query)
+            tap = query.include?('FROM "cask_install"') ? "homebrew/cask" : "homebrew/core"
+            yield({ "package" => "old-name", "tap_name" => tap, "count" => 2 })
+            yield({ "package" => "new-name", "tap_name" => tap, "count" => 3 })
+          end
+
+          puts JSON.generate(influx.query(categories: [:formula_install, :cask_install]).map { |report| report[:items] })
+        RUBY
+      )
+      raise stderr unless status.success?
+
+      expect(JSON.parse(stdout)).to eq([
+        [{ "number" => 1, "formula" => "new-name", "count" => "5", "percent" => "100" }],
+        [{ "number" => 1, "cask" => "new-name", "count" => "5", "percent" => "100" }],
+      ])
+    end
+
+    context "with platform dimensions" do
+      before do
+        ENV.delete("HOMEBREW_NO_ANALYTICS")
+        ENV["HOMEBREW_INFLUXDB_TOKEN"] = "token"
+      end
+
+      it "anonymises custom prefixes while preserving standard prefixes case-insensitively" do
+        command = described_class.new
+        allow(command).to receive(:each_influx_record)
+          .and_yield({ "prefix" => "/OPT/HOMEBREW", "os" => "macOS", "arch" => "arm64", "count" => 1 })
+          .and_yield({ "prefix" => "/private/user/brew", "os" => "Linux", "arch" => "x86_64", "count" => 2 })
+
+        expect(command.query(categories: [:homebrew_prefixes]).fetch(0).fetch(:items))
+          .to eq([
+            { number: 1, "prefix" => "custom-prefix (Linux x86_64)", count: "2", percent: "66.67" },
+            { number: 2, "prefix" => "/OPT/HOMEBREW", count: "1", percent: "33.33" },
+          ])
+      end
+
+      it "keeps CI and non-CI platform counts separate" do
+        command = described_class.new
+        allow(command).to receive(:each_influx_record)
+          .and_yield({ "os" => "Linux", "arch" => "x86_64", "ci" => "true", "count" => 2 })
+          .and_yield({ "os" => "Linux", "arch" => "x86_64", "ci" => "false", "count" => 1 })
+
+        expect(command.query(categories: [:homebrew_os_arch_ci]).fetch(0).fetch(:items))
+          .to eq([
+            { number: 1, "os_arch_ci" => "Linux x86_64 (CI)", count: "2", percent: "66.67" },
+            { number: 2, "os_arch_ci" => "Linux x86_64", count: "1", percent: "33.33" },
+          ])
+      end
+    end
+
+    context "with package renames and tap migrations" do
+      before do
+        ENV.delete("HOMEBREW_NO_ANALYTICS")
+        ENV["HOMEBREW_INFLUXDB_TOKEN"] = "token"
+        allow(Tap).to receive(:all).and_return(
+          [CoreTap.instance, CoreCaskTap.instance, Tap.fetch("homebrew/old"), Tap.fetch("user/tap")],
+        )
+        allow(CoreTap.instance).to receive_messages(
+          formula_renames: { "old-formula" => "new-formula" },
+          cask_renames:    {},
+          tap_migrations:  { "moved-formula" => "user/tap/new-formula" },
+        )
+        allow(CoreCaskTap.instance).to receive_messages(
+          formula_renames: {},
+          cask_renames:    { "old-cask" => "new-cask" },
+          tap_migrations:  { "moved-cask" => "user/tap/new-cask" },
+        )
+        allow(Tap.fetch("homebrew/old")).to receive_messages(
+          formula_renames: {},
+          cask_renames:    {},
+          tap_migrations:  { "old-formula" => "homebrew/core/old-formula",
+                             "old-cask"    => "homebrew/cask" },
+        )
+        [:formula_renames, :cask_renames, :tap_migrations].each do |method|
+          allow(Tap.fetch("user/tap")).to receive(method).and_raise("Unexpected third-party metadata read")
+        end
+      end
+
+      [[:formula_install, :formula, "homebrew/core"],
+       [:formula_install_on_request, :formula, "homebrew/core"],
+       [:build_error, :formula, "homebrew/core"],
+       [:cask_install, :cask, "homebrew/cask"]].each do |category, dimension, tap_name|
+        it "combines renamed #{category} rows and updates totals" do
+          T.bind(self, RSpec::Core::ExampleGroup)
+          command = described_class.new
+          allow(command).to receive(:each_influx_record)
+            .and_yield({ "package" => "old-#{dimension}", "tap_name" => tap_name, "count" => 2 })
+            .and_yield({ "package" => "new-#{dimension}", "tap_name" => tap_name, "count" => 3 })
+
+          expect(command.query(categories: [category]).fetch(0)).to include(
+            total_items: 1,
+            total_count: 5,
+            items:       [{ number: 1, dimension => "new-#{dimension}", count: "5", percent: "100" }],
+          )
+        end
+
+        it "combines migrated #{category} rows under their destination tap" do
+          T.bind(self, RSpec::Core::ExampleGroup)
+          command = described_class.new
+          allow(command).to receive(:each_influx_record)
+            .and_yield({ "package" => "moved-#{dimension}", "tap_name" => tap_name, "count" => 2 })
+            .and_yield({ "package" => "new-#{dimension}", "tap_name" => "user/tap", "count" => 3 })
+
+          expect(command.query(categories: [category]).fetch(0)).to include(
+            total_items: 1,
+            total_count: 5,
+            items:       [{ number: 1, dimension => "user/tap/new-#{dimension}", count: "5", percent: "100" }],
+          )
+        end
+
+        it "resolves migrations before filtering #{category} to official packages" do
+          T.bind(self, RSpec::Core::ExampleGroup)
+          command = described_class.new
+          allow(command).to receive(:each_influx_record) do |query, &block|
+            records = [
+              { "package" => "old-#{dimension}", "tap_name" => "homebrew/old", "count" => 2 },
+              { "package" => "new-#{dimension}", "tap_name" => tap_name, "count" => 3 },
+              { "package" => "moved-#{dimension}", "tap_name" => tap_name, "count" => 7 },
+              { "package" => "new-#{dimension}", "tap_name" => "unrelated/tap", "count" => 11 },
+            ]
+            if query.include?("^homebrew/(core|cask)$")
+              records.select! { |record| record["tap_name"] == tap_name }
+            end
+            records.each(&block)
+          end
+
+          expect(command.query(categories: [category], all_core_formulae_json: true).fetch(0)).to include(
+            total_items: 1,
+            total_count: 5,
+            formulae:    { "new-#{dimension}" => [{ dimension => "new-#{dimension}", count: "5" }] },
+          )
+        end
+
+        it "keeps third-party #{category} names separate without reading their metadata" do
+          T.bind(self, RSpec::Core::ExampleGroup)
+          command = described_class.new
+          allow(command).to receive(:each_influx_record)
+            .and_yield({ "package" => "old-#{dimension}", "tap_name" => tap_name, "count" => 5 })
+            .and_yield({ "package" => "old-#{dimension}", "tap_name" => "user/tap", "count" => 5 })
+            .and_yield({ "package" => "new-#{dimension}", "tap_name" => "user/tap", "count" => 5 })
+
+          expect(command.query(categories: [category]).fetch(0).fetch(:items)).to eq([
+            { number: 1, dimension => "new-#{dimension}", count: "5", percent: "33.33" },
+            { number: 2, dimension => "user/tap/old-#{dimension}", count: "5", percent: "33.33" },
+            { number: 3, dimension => "user/tap/new-#{dimension}", count: "5", percent: "33.33" },
+          ])
+        end
+      end
+
+      it "keeps HEAD counts separate after resolving formula renames" do
+        command = described_class.new
+        allow(command).to receive(:each_influx_record)
+          .and_yield({ "package" => "old-formula", "tap_name" => "homebrew/core", "count" => 2,
+                       "options" => "--HEAD --unrelated" })
+          .and_yield({ "package" => "new-formula", "tap_name" => "homebrew/core", "count" => 3,
+                       "options" => "--HEAD" })
+          .and_yield({ "package" => "new-formula", "tap_name" => "homebrew/core", "count" => 7 })
+
+        expect(command.query(categories: [:formula_install], all_core_formulae_json: true).fetch(0)).to include(
+          total_items: 2,
+          total_count: 12,
+          formulae:    { "new-formula" => [{ formula: "new-formula", count: "7" },
+                                           { formula: "new-formula --HEAD", count: "5" }] },
+        )
+      end
+
+      it "does not loop on cyclic renames" do
+        command = described_class.new
+        allow(CoreTap.instance).to receive(:formula_renames).and_return("old-formula" => "old-formula")
+        allow(command).to receive(:each_influx_record)
+          .and_yield({ "package" => "old-formula", "tap_name" => "homebrew/core", "count" => 2 })
+
+        expect(command.query(categories: [:formula_install]).fetch(0).fetch(:items))
+          .to eq([{ number: 1, formula: "old-formula", count: "2", percent: "100" }])
+      end
+    end
+
     it "ranks sampled environment configurations by non-default use" do
       ENV.delete("HOMEBREW_NO_ANALYTICS")
       ENV["HOMEBREW_INFLUXDB_TOKEN"] = "token"
@@ -99,6 +315,44 @@ RSpec.describe Utils::Analytics::Influx do
           include('GROUP BY "env_config","env_config_state"'),
         ),
       )
+    end
+  end
+
+  describe "#test_bot_dimension" do
+    it "sorts options and includes the platform and successful result" do
+      expect(described_class.new.test_bot_dimension("audit foo --strict --online", os: "macOS", arch: "arm64",
+                                                                                passed: true))
+        .to eq("audit foo --online --strict (macOS arm64) (PASSED)")
+    end
+
+    it "includes failed results" do
+      expect(described_class.new.test_bot_dimension("test foo", os: "Linux", arch: "x86_64", passed: false))
+        .to eq("test foo (Linux x86_64) (FAILED)")
+    end
+
+    it "ignores commands outside the formula test workflow" do
+      expect(described_class.new.test_bot_dimension("info foo", os: "Linux", arch: "x86_64", passed: true)).to be_nil
+    end
+
+    it "ignores qualified formula names from legacy events" do
+      expect(described_class.new.test_bot_dimension("audit user/tap/foo", os: "Linux", arch: "x86_64", passed: true))
+        .to be_nil
+    end
+
+    it "ignores legacy events containing an empty tap option" do
+      expect(described_class.new.test_bot_dimension("install foo --tap=", os: "Linux", arch: "x86_64", passed: true))
+        .to be_nil
+    end
+
+    it "ignores dependency-only installs" do
+      expect(described_class.new.test_bot_dimension("install foo --only-dependencies", os: "Linux", arch: "x86_64",
+                                                                                      passed: true)).to be_nil
+    end
+
+    it "ignores cached installs" do
+      expect(described_class.new.test_bot_dimension("install foo --cached", os: "Linux", arch: "x86_64",
+passed: true))
+        .to be_nil
     end
   end
 

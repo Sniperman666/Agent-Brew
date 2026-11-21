@@ -26,7 +26,7 @@ module Homebrew
         max_time:        55,
         timeout:         60,
         retries:         0,
-      }.freeze, T::Hash[Symbol, T.untyped])
+      }.freeze, { connect_timeout: Integer, max_time: Integer, timeout: Integer, retries: Integer })
       MAX_CONSECUTIVE_GITHUB_API_ERRORS = 5
       MAX_GITHUB_API_RETRIES = 3
       PYPI_UNSTABLE_VERSION_REGEX = /^(?:\d+!)?\d+(?:\.\d+)*(?:a|b|rc)\d+|\.dev\d+$/i
@@ -144,8 +144,8 @@ module Homebrew
             tap = Tap.fetch(args.tap)
             raise UsageError, "`--tap` requires `--auto` for official taps." if tap.official?
 
-            formulae = args.cask? ? [] : tap.formula_files.map { |path| Formulary.factory(path) }
-            casks = args.formula? ? [] : tap.cask_files.map { |path| Cask::CaskLoader.load(path) }
+            formulae = args.cask? ? [] : tap.formula_files.map { |path| Formulary.from_path(path) }
+            casks = args.formula? ? [] : tap.cask_files.map { |path| Cask::CaskLoader.from_path(path) }
             formulae + casks
           elsif args.installed?
             formulae = args.cask? ? [] : Formula.installed
@@ -193,10 +193,13 @@ module Homebrew
           name = formula_or_cask.name
           text = "Formula is #{disabled ? "disabled" : "HEAD-only"} so not accepting updates.\n"
         else
-          skip = disabled || formula_or_cask.version.latest?
+          version = formula_or_cask.version
+          skip = disabled || version.nil? || version.latest?
           name = formula_or_cask.token
           text = if disabled
             "Cask is disabled so not accepting updates.\n"
+          elsif version.nil?
+            "Cask has no version for the current platform so `brew bump` cannot check it.\n"
           else
             "Cask uses `version :latest` so `brew bump` cannot check it.\n"
           end
@@ -255,9 +258,6 @@ module Homebrew
           [nil, arch, is_cask_with_blocks ? arch : :general]
         end
         if formula_or_cask.is_a?(Cask::Cask) && formula_or_cask.on_os_blocks_exist?
-          sourcefile_path = formula_or_cask.sourcefile_path
-          raise "unexpected nil sourcefile_path" unless sourcefile_path
-
           current_os = Homebrew::SimulateSystem.current_os
           macos = if MacOSVersion::SYMBOLS.include?(current_os)
             current_os
@@ -266,7 +266,7 @@ module Homebrew
           end
           systems = { macos:, linux: :linux }
           detected_versions = {}
-          loaded_cask = Cask::CaskLoader.load(sourcefile_path)
+          loaded_cask = formula_or_cask.refresh_copy
           detected_system_options = BumpVersionParser::VERSION_PLATFORMS.filter_map do |version_type, (system, arch)|
             os = systems.fetch(system)
             tag = Utils::Bottles::Tag.new(system: os, arch:)
@@ -292,8 +292,6 @@ module Homebrew
 
         system_options.each do |os, arch, version_key|
           SimulateSystem.with(os:, arch:) do
-            # We reload the formula/cask here to ensure we're getting the
-            # correct version for the current platform
             if formula_or_cask.is_a?(Formula)
               loaded_formula_or_cask = formula_or_cask
               stable = loaded_formula_or_cask.stable
@@ -301,10 +299,9 @@ module Homebrew
 
               current_version_value = stable.version
             else
-              sourcefile_path = formula_or_cask.sourcefile_path
-              raise "unexpected nil sourcefile_path" unless sourcefile_path
+              loaded_formula_or_cask = formula_or_cask.refresh_copy
+              next unless loaded_formula_or_cask.version
 
-              loaded_formula_or_cask = Cask::CaskLoader.load(sourcefile_path)
               current_version_value = Version.new(loaded_formula_or_cask.version)
             end
 
@@ -343,33 +340,25 @@ module Homebrew
         # Collapse identical platform results to `general`
         # only when every platform returned a result.
         if platform_specific
-          new_version_values = new_versions.values.compact
-          if new_version_values.size == system_options.size && new_version_values.uniq.one?
-            new_versions = { general: new_version_values.first }
-          end
-          cooldown_skipped_version_values = cooldown_skipped_versions.values
-          if cooldown_skipped_version_values.size == system_options.size && cooldown_skipped_version_values.uniq.one?
-            cooldown_skipped_versions = { general: cooldown_skipped_version_values.first }
+          [new_versions, cooldown_skipped_versions].each do |versions|
+            values = versions.values.compact
+            next if values.size != system_options.size || !values.uniq.one?
+
+            versions.replace(general: values.first)
           end
         # Consolidate into a single general version when only one architecture
-        # was simulated (e.g. `depends_on arch:` restricts to a single arch) or
-        # when the arm and intel versions are identical, as happens with casks
-        # where only the checksums differ.
-        elsif is_cask_with_blocks && arch_options.length == 1
-          single_arch = arch_options[0]
+        # has a version or when the arm and intel versions are identical, as
+        # happens with casks where only the checksums differ.
+        elsif is_cask_with_blocks && current_versions.one?
+          single_arch = current_versions.keys.fetch(0)
           current_versions = { general: current_versions[single_arch] }
           new_versions = { general: new_versions[single_arch] }
           cooldown_skipped_versions = { general: cooldown_skipped_versions[single_arch] }.compact
         else
-          if current_versions[:arm].present? && current_versions[:arm] == current_versions[:intel]
-            current_versions = { general: current_versions[:arm] }
-          end
-          if new_versions[:arm].present? && new_versions[:arm] == new_versions[:intel]
-            new_versions = { general: new_versions[:arm] }
-          end
-          if cooldown_skipped_versions[:arm].present? &&
-             cooldown_skipped_versions[:arm] == cooldown_skipped_versions[:intel]
-            cooldown_skipped_versions = { general: cooldown_skipped_versions[:arm] }
+          [current_versions, new_versions, cooldown_skipped_versions].each do |versions|
+            next if versions[:arm].blank? || versions[:arm] != versions[:intel]
+
+            versions.replace(general: versions[:arm])
           end
         end
 
@@ -399,40 +388,30 @@ module Homebrew
                                   false }
         end
 
-        # Collect resource version info for formulae with resources that have explicit livecheck blocks
-        resource_versions = if formula_or_cask.is_a?(Formula) && new_version.general.is_a?(Version)
-          collect_resource_versions(formula_or_cask, new_version.general.to_s)
-        else
-          []
-        end
+        # Collect resource version info for formulae with resources that have
+        # explicit livecheck blocks, only when the formula has a newer version
+        resource_versions =
+          if formula_or_cask.is_a?(Formula) &&
+             (new_version_general = new_version.general).is_a?(Version) &&
+             (current_version_general = current_version.general) &&
+             new_version_general > current_version_general
+            collect_resource_versions(formula_or_cask, new_version_general.to_s)
+          else
+            []
+          end
 
         if !args.no_pull_requests? &&
            !newer_than_upstream.all? { |_k, v| v == true }
-          pull_request_version = nil
-          if (new_version_arm = new_version.arm) &&
-             !message?(new_version_arm) &&
-             (new_version_arm != current_version.arm)
-            # We use the ARM version for the pull request version even if there
-            # are multiple arch versions to be consistent with the behavior of
-            # bump-cask-pr.
-            pull_request_version = new_version_arm.to_s
-          elsif (new_version_intel = new_version.intel) &&
-                !message?(new_version_intel) &&
-                (new_version_intel != current_version.intel)
-            pull_request_version = new_version_intel.to_s
-          elsif (new_version_linux_arm = new_version.linux_arm) &&
-                !message?(new_version_linux_arm) &&
-                (new_version_linux_arm != current_version.linux_arm)
-            pull_request_version = new_version_linux_arm.to_s
-          elsif (new_version_linux_intel = new_version.linux_intel) &&
-                !message?(new_version_linux_intel) &&
-                (new_version_linux_intel != current_version.linux_intel)
-            pull_request_version = new_version_linux_intel.to_s
-          elsif (new_version_general = new_version.general) &&
-                !message?(new_version_general) &&
-                (new_version_general != current_version.general)
-            pull_request_version = new_version_general.to_s
-          end
+          # Prefer ARM for the pull request version, matching bump-cask-pr.
+          pull_request_version = [
+            [new_version.arm, current_version.arm],
+            [new_version.intel, current_version.intel],
+            [new_version.linux_arm, current_version.linux_arm],
+            [new_version.linux_intel, current_version.linux_intel],
+            [new_version.general, current_version.general],
+          ].find do |candidate, current|
+            candidate && !message?(candidate) && candidate != current
+          end&.first&.to_s
 
           if pull_request_version
             duplicate_pull_requests = retrieve_pull_requests(formula_or_cask, version: pull_request_version)
@@ -794,111 +773,88 @@ module Homebrew
       def version_with_cooldown(version_info, current = nil)
         return unless current
 
-        latest = Version.new(version_info[:latest]) if version_info[:latest]
+        latest_str = version_info[:latest_throttled] || version_info[:latest]
+        latest = Version.new(latest_str) if latest_str
         return unless latest
 
         strategy = T.cast(version_info.dig(:meta, :strategy), T.nilable(String))
         return unless compare_versions_for_strategy(strategy, latest.to_s, current.to_s)&.positive?
 
-        case strategy
-        when "Npm"
-          url = version_info.dig(:meta, :url, :strategy)&.delete_suffix("/latest")
-          return unless url
+        url = version_info.dig(:meta, :url, :strategy)
+        original_url = version_info.dig(:meta, :url, :original)
+        current_str = current.to_s
+        # Each strategy lists `[version, publish time]` pairs, without yanked
+        # releases or prereleases (unless the current version is one).
+        releases = case strategy
+        when "Crate"
+          return if (content = cooldown_content(url, version_info[:content])).blank?
 
-          stdout, _stderr, status = Utils::Curl.curl_output(*DEFAULT_CURL_ARGS, url, **DEFAULT_CURL_OPTIONS).to_a
-          return unless status.success?
-          return if (content = stdout.scrub).blank?
-
-          json = Homebrew::Livecheck::Strategy::Json.parse_json(content)
-          release_dates = json["time"]&.except("created", "modified")
-                                      &.transform_values { |v| DateTime.parse(v) }
-          return unless release_dates.present?
-
-          current_str = current.to_s
-          latest_str = latest.to_s
           current_is_prerelease = Semver.prerelease?(current_str)
-          cooldown_interval = (DateTime.now - Homebrew::RELEASE_COOLDOWN_DAYS)
-          release_dates.sort_by { |_, date| date }.reverse_each do |version_str, date|
-            return Version.new(version_str) if version_str == current_str
+          content.each_line.filter_map do |line|
+            release = Homebrew::Livecheck::Strategy::Json.parse_json(line)
+            next if release["yanked"]
+            next if !current_is_prerelease && Semver.prerelease?(release["vers"])
 
-            latest_comparison = compare_versions_for_strategy(strategy, version_str, latest_str)
-            next if latest_comparison.nil? || latest_comparison.positive?
+            [release["vers"], release["pubtime"]]
+          end
+        when "Npm"
+          return if (content = cooldown_content(url&.delete_suffix("/latest"))).blank?
 
-            current_comparison = compare_versions_for_strategy(strategy, version_str, current_str)
-            next if current_comparison.nil? || current_comparison.negative?
-            next if !current_is_prerelease && Semver.prerelease?(version_str)
-
-            return Version.new(version_str) if date < cooldown_interval
+          current_is_prerelease = Semver.prerelease?(current_str)
+          json = Homebrew::Livecheck::Strategy::Json.parse_json(content)
+          json["time"].to_h.except("created", "modified").reject do |version_str, _|
+            !current_is_prerelease && Semver.prerelease?(version_str)
           end
         when "Pypi"
-          url = version_info.dig(:meta, :url, :strategy)
-          original_url = version_info.dig(:meta, :url, :original)
-          return if !url || !original_url
-
-          suffix = Homebrew::Livecheck::Strategy::Pypi::URL_MATCH_REGEX.match(original_url)&.[](:suffix)
+          suffix = Homebrew::Livecheck::Strategy::Pypi::URL_MATCH_REGEX.match(original_url.to_s)&.[](:suffix)
           return unless suffix
+          return if (content = cooldown_content(url, version_info[:content])).blank?
 
-          content = version_info[:content]
-          unless content
-            stdout, _stderr, status = Utils::Curl.curl_output(*DEFAULT_CURL_ARGS, url, **DEFAULT_CURL_OPTIONS).to_a
-            return unless status.success?
-
-            content = stdout.scrub
-          end
-          return if content.blank?
-
-          json = Homebrew::Livecheck::Strategy::Json.parse_json(content)
-          return unless (releases = json["releases"])
-
-          current_str = current.to_s
           current_is_prerelease = current_str.match?(PYPI_UNSTABLE_VERSION_REGEX)
-          cooldown_interval = (DateTime.now - Homebrew::RELEASE_COOLDOWN_DAYS)
-          releases.sort_by { |k, _| Version.new(k) }.reverse_each do |version_str, assets|
-            version = Version.new(version_str)
-            return version if version_str == current_str
-            next if (version > latest) || (version < current)
-            next if !current_is_prerelease && version_str.match?(PYPI_UNSTABLE_VERSION_REGEX)
+          json = Homebrew::Livecheck::Strategy::Json.parse_json(content)
+          json["releases"].to_a.flat_map do |version_str, assets|
+            next [] if !current_is_prerelease && version_str.match?(PYPI_UNSTABLE_VERSION_REGEX)
 
-            assets.each do |asset|
-              next if asset["yanked"]
-              next unless asset["url"]&.end_with?(suffix)
-              next unless (date_str = asset["upload_time_iso_8601"])
-
-              date = DateTime.parse(date_str)
-              return version if date < cooldown_interval
+            assets.filter_map do |asset|
+              [version_str, asset["upload_time_iso_8601"]] if !asset["yanked"] && asset["url"]&.end_with?(suffix)
             end
           end
         when "RubyGems"
-          url = version_info.dig(:meta, :url, :strategy)&.sub(%r{/latest\.json\z}, ".json")
-          original_url = version_info.dig(:meta, :url, :original)
-          return if !url || !original_url
-
-          match = Homebrew::Livecheck::Strategy::RubyGems::URL_MATCH_REGEX.match(original_url)
+          match = Homebrew::Livecheck::Strategy::RubyGems::URL_MATCH_REGEX.match(original_url.to_s)
           return unless match
-
-          stdout, _stderr, status = Utils::Curl.curl_output(*DEFAULT_CURL_ARGS, url, **DEFAULT_CURL_OPTIONS).to_a
-          return unless status.success?
-          return if (content = stdout.scrub).blank?
+          return if (content = cooldown_content(url&.sub(%r{/latest\.json\z}, ".json"))).blank?
 
           json = Homebrew::Livecheck::Strategy::Json.parse_json(content)
           return unless json.is_a?(Array)
 
-          current_str = current.to_s
-          cooldown_interval = (DateTime.now - Homebrew::RELEASE_COOLDOWN_DAYS)
-          json.sort_by { |release| Version.new(release["number"]) }.reverse_each do |release|
+          current_is_prerelease = Gem::Version.correct?(current_str) && Gem::Version.new(current_str).prerelease?
+          json.filter_map do |release|
             next if release["platform"] != (match[:platform] || "ruby")
+            next if release["prerelease"] && !current_is_prerelease
 
-            version_str = release["number"]
-            version = Version.new(version_str)
-            return version if version_str == current_str
-            next if (version > latest) || (version < current)
-            next if release["prerelease"] &&
-                    !(Gem::Version.correct?(current_str) && Gem::Version.new(current_str).prerelease?)
-            next unless (date_str = release["created_at"])
-
-            return version if DateTime.parse(date_str) < cooldown_interval
+            [release["number"], release["created_at"]]
           end
         end
+        return if releases.blank?
+
+        latest_str = latest.to_s
+        cooldown_interval = (DateTime.now - Homebrew::RELEASE_COOLDOWN_DAYS)
+        cooldown_versions = releases.filter_map do |version_str, date_str|
+          next unless date_str
+
+          latest_comparison = compare_versions_for_strategy(strategy, version_str, latest_str)
+          next if latest_comparison.nil? || latest_comparison.positive?
+
+          current_comparison = compare_versions_for_strategy(strategy, version_str, current_str)
+          next if current_comparison.nil? || current_comparison.negative?
+
+          version_str if DateTime.parse(date_str) < cooldown_interval
+        end
+        cooldown_version = cooldown_versions.max do |left, right|
+          compare_versions_for_strategy(strategy, left, right) || 0
+        end
+        # Keep the current version when every newer release is in cooldown.
+        Version.new(cooldown_version || current_str)
       end
 
       sig {
@@ -940,6 +896,16 @@ module Homebrew
       end
 
       private
+
+      # Returns release metadata already fetched by livecheck or fetches it.
+      sig { params(url: T.nilable(String), content: T.nilable(String)).returns(T.nilable(String)) }
+      def cooldown_content(url, content = nil)
+        return content if content
+        return unless url
+
+        stdout, _stderr, status = Utils::Curl.curl_output(*DEFAULT_CURL_ARGS, url, **DEFAULT_CURL_OPTIONS).to_a
+        stdout.scrub if status.success?
+      end
 
       sig { params(formula_or_cask: T.any(Formula, Cask::Cask)).returns(T::Boolean) }
       def skip_repology?(formula_or_cask)
@@ -1070,19 +1036,20 @@ module Homebrew
         )
         return "unable to get versions", nil if version_info.blank?
 
-        if !version_info.key?(:latest_throttled)
-          latest = Version.new(version_info[:latest])
-          cooldown_version = version_with_cooldown(version_info, current)
-          cooldown_skipped = if cooldown_version
-            strategy = version_info.dig(:meta, :strategy)
-            latest if compare_versions_for_strategy(strategy, cooldown_version.to_s, latest.to_s)&.negative?
-          end
-          [cooldown_version || latest, cooldown_skipped]
-        elsif version_info[:latest_throttled].nil?
-          ["unable to get throttled versions", nil]
-        else
-          [Version.new(version_info[:latest_throttled]), nil]
+        # We ignore cooldown for patch-based throttle as we are replacing usage
+        # with time-based throttle. Throttle rate and days are mutually exclusive.
+        if version_info.key?(:latest_throttled)
+          return "unable to get throttled versions", nil if version_info[:latest_throttled].nil?
+          return Version.new(version_info[:latest_throttled]), nil if formula_or_cask.livecheck.throttle
         end
+
+        latest = Version.new(version_info[:latest_throttled] || version_info[:latest])
+        cooldown_version = version_with_cooldown(version_info, current)
+        cooldown_skipped = if cooldown_version
+          strategy = version_info.dig(:meta, :strategy)
+          latest if compare_versions_for_strategy(strategy, cooldown_version.to_s, latest.to_s)&.negative?
+        end
+        [cooldown_version || latest, cooldown_skipped]
       rescue => e
         ["error: #{e}", nil]
       end

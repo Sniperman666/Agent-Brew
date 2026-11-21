@@ -22,7 +22,6 @@ module Homebrew
     end
     RawStep = T.type_alias { T::Hash[T.any(String, Symbol), RawStepValue] }
     SystemCommandArg = T.type_alias { T.any(String, Pathname) }
-    TemplateTokenValue = T.type_alias { T.any(String, Pathname) }
 
     sig { params(file: Pathname, id: T.any(String, Pathname), resolve_source: T::Boolean).void }
     def self.change_dylib_id(file, id, resolve_source: false)
@@ -174,10 +173,8 @@ module Homebrew
 
       sig { params(step: ::T::Hash[String, ::T.nilable(StepValue)]).returns(Step) }
       def self.compact_step(step)
-        compacted_step = ::T.cast(
-          ::Utils.deep_compact_blank(step.except(*PRESERVED_STEP_VALUE_KEYS)) || {},
-          Step,
-        )
+        compacted_step = ::Utils.deep_compact_blank(step.except(*PRESERVED_STEP_VALUE_KEYS)) || {}
+        compacted_step = ::T.cast(compacted_step, Step)
         PRESERVED_STEP_VALUE_KEYS.each do |key|
           value = step[key]
           next if value.nil?
@@ -202,7 +199,8 @@ module Homebrew
           end
         when Hash
           if key == "env"
-            ::T.cast(obj.to_h { |env_key, value| [env_key.to_s, value&.to_s] }.compact, PathSpec)
+            values = obj.to_h { |env_key, value| [env_key.to_s, value&.to_s] }.compact
+            ::T.cast(values, PathSpec)
           else
             normalise_path_value(obj)
           end
@@ -224,7 +222,8 @@ module Homebrew
       def self.normalise_path_value(obj)
         case obj
         when Hash
-          ::T.cast(obj.to_h { |key, value| [key.to_s, value&.to_s] }.compact_blank, PathSpec)
+          values = obj.to_h { |key, value| [key.to_s, value&.to_s] }.compact_blank
+          ::T.cast(values, PathSpec)
         else
           { "path" => obj.to_s }
         end
@@ -931,7 +930,17 @@ module Homebrew
       def run(steps, phase: :install, privileged_step_handler: nil, reset_guard_results: true)
         @guard_results.clear if reset_guard_results
         DSL.normalise_steps(steps).each_with_index do |step, index|
-          next if phase != :uninstall && !step_guards_match?(step)
+          if phase != :uninstall
+            if step["type"] == "move" && context_value(:temp)
+              source = resolve_step_path(step, "source")
+              if temporary_backup_marker(source)&.exist? && !source.exist? && !source.symlink?
+                raise "Expected cask backup is missing:\n#{source}"
+              end
+            end
+
+            guards = T.cast(step["guards"], T.nilable(PathSpecs))
+            next if guards && !guards.all? { |guard| guard_matches?(guard) }
+          end
 
           if privileged_step_handler && sudo_required?([step])
             privileged_step_handler.call(index)
@@ -949,30 +958,30 @@ module Homebrew
           if phase == :uninstall
             next [] if step["type"] != "symlink" || step["uninstall"] != true
 
-            next [resolve_path(step_path(step, "target")).parent]
+            next [resolve_step_path(step, "target").parent]
           end
 
           case step.fetch("type")
           when "mkdir_p"
-            path = resolve_path(step_path(step, "path"))
+            path = resolve_step_path(step, "path")
             [path.parent.directory? ? path : path.parent]
           when "mkdir", "touch", "write"
-            [resolve_path(step_path(step, "path")).parent]
+            [resolve_step_path(step, "path").parent]
           when "move"
-            [resolve_path(step_path(step, "source")).parent, resolve_path(step_path(step, "target")).parent]
+            [resolve_step_path(step, "source").parent, resolve_step_path(step, "target").parent]
           when "move_children", "move_contents"
-            [resolve_path(step_path(step, "source")), resolve_path(step_path(step, "target"))]
+            [resolve_step_path(step, "source"), resolve_step_path(step, "target")]
           when "copy", "symlink"
-            [resolve_path(step_path(step, "target")).parent]
+            [resolve_step_path(step, "target").parent]
           when "remove"
             step_paths(step, "paths").flat_map { |path| expand_path_glob(path) }.map(&:parent)
           when "inreplace", "change_dylib_id"
-            path = resolve_path(step_path(step, (step["type"] == "inreplace") ? "path" : "source"))
+            path = resolve_step_path(step, (step["type"] == "inreplace") ? "path" : "source")
             [path.exist? ? path : path.parent]
           when "link_dir", "link_children"
-            [resolve_path(step_path(step, "target"))]
+            [resolve_step_path(step, "target")]
           when "run"
-            paths = step.key?("stdout_path") ? [resolve_path(step_path(step, "stdout_path")).parent] : []
+            paths = step.key?("stdout_path") ? [resolve_step_path(step, "stdout_path").parent] : []
             if step.key?("writable_paths")
               paths.concat(step_paths(step, "writable_paths").map do |path|
                 resolve_path(path)
@@ -1001,19 +1010,111 @@ module Homebrew
       sig { params(step: Step).void }
       def run_install_step(step)
         case step.fetch("type")
+        when "mkdir", "mkdir_p", "init_data_dir", "touch", "move", "move_children", "move_contents", "copy",
+             "remove", "inreplace", "link_dir", "link_children", "symlink", "write"
+          run_file_step(step)
+        when "run"
+          run_serialised_command(step)
+        when "terminate_process"
+          run_terminate_process(step)
+        when "change_dylib_id"
+          Homebrew::InstallSteps.change_dylib_id(
+            resolve_step_path(step, "source"),
+            expand_template_tokens(step_string(step, "id")),
+            resolve_source: step["resolve_source"] == true,
+          )
+        when "warn"
+          opoo expand_template_tokens(step_string(step, "message"))
+        when "configure_gcc_runtime"
+          run_configure_gcc_runtime
+        when "install_gzipped_executable"
+          run_install_gzipped_executable(step)
+        when "configure_glibc_runtime"
+          run_configure_glibc_runtime
+        when "configure_clang_system"
+          run_configure_clang_system
+        when "configure_php"
+          run_configure_php
+        when "bootstrap_cpython"
+          run_bootstrap_cpython
+        when "bootstrap_pypy"
+          run_bootstrap_pypy(step_string(step, "abi_version"))
+        when "set_permissions"
+          run_set_permissions(step)
+        when "set_ownership"
+          run_set_ownership(step)
+        when "compile_gsettings_schemas"
+          run_formula_tool("glib", "glib-compile-schemas", resolve_step_path(step, "path"))
+        when "gio_querymodules"
+          run_formula_tool("glib", "gio-querymodules", resolve_step_path(step, "path"))
+        when "gdk_pixbuf_query_loaders"
+          run_formula_tool("gdk-pixbuf", "gdk-pixbuf-query-loaders", "--update-cache")
+        when "gtk_update_icon_cache"
+          require "utils/path"
+          if Utils::Path.formula_any_version_installed?("gtk4")
+            run_formula_tool("gtk4", "gtk4-update-icon-cache", "-q", "-t", "-f",
+                             resolve_step_path(step, "path"))
+          else
+            run_formula_tool("gtk+3", "gtk3-update-icon-cache", "-q", "-t", "-f",
+                             resolve_step_path(step, "path"))
+          end
+        when "update_mime_database"
+          run_formula_tool("shared-mime-info", "update-mime-database", resolve_step_path(step, "path"))
+        when "update_desktop_database"
+          run_formula_tool("desktop-file-utils", "update-desktop-database", resolve_step_path(step, "path"))
+        when "delete_keychain_certificate"
+          certificate_hash = nil
+          if step.key?("matching_certificate")
+            certificate = resolve_step_path(step, "matching_certificate")
+            return unless certificate.exist?
+
+            certificate_hash = run_command_output("/usr/bin/openssl", "x509", "-fingerprint", "-sha256", "-noout",
+                                                  "-in", certificate)
+                               .lines
+                               .first
+                               .to_s
+                               .split("=", 2)[1]
+                               .to_s
+                               .delete(":")
+                               .strip
+                               .upcase
+            return if certificate_hash.blank?
+          end
+
+          certificate_hashes = run_command_output(
+            "/usr/bin/security", "find-certificate", "-a", "-c", step_string(step, "name"), "-Z",
+            sudo: true
+          ).lines.filter_map { |line| line[/\ASHA-256 hash:\s*(\S+)/, 1]&.upcase }
+
+          if certificate_hash
+            run_command "/usr/bin/security", "delete-certificate", "-Z", certificate_hash, sudo: true if
+              certificate_hashes.include?(certificate_hash)
+          else
+            certificate_hashes.each do |matching_certificate_hash|
+              run_command "/usr/bin/security", "delete-certificate", "-Z", matching_certificate_hash, sudo: true
+            end
+          end
+        else
+          raise ArgumentError, "unknown install step: #{step.fetch("type")}"
+        end
+      end
+
+      sig { params(step: Step).void }
+      def run_file_step(step)
+        case step.fetch("type")
         when "mkdir"
-          resolve_path(step_path(step, "path")).mkdir
+          resolve_step_path(step, "path").mkdir
         when "mkdir_p"
-          resolve_path(step_path(step, "path")).mkpath
+          resolve_step_path(step, "path").mkpath
         when "init_data_dir"
           run_init_data_dir(step)
         when "touch"
-          path = resolve_path(step_path(step, "path"))
+          path = resolve_step_path(step, "path")
           path.dirname.mkpath
           FileUtils.touch path
         when "move"
           source = resolve_step_source(step)
-          target = resolve_path(step_path(step, "target"))
+          target = resolve_step_path(step, "target")
           target.dirname.mkpath
           destination = step_destination(source, target)
           if step.key?("overwrite")
@@ -1031,8 +1132,8 @@ module Homebrew
           end
           FileUtils.rm_f marker if (marker = temporary_backup_marker(source))
         when "move_children", "move_contents"
-          source = resolve_path(step_path(step, "source"))
-          target = resolve_path(step_path(step, "target"))
+          source = resolve_step_path(step, "source")
+          target = resolve_step_path(step, "target")
           target.mkpath
           children = source.children.reject { |child| child == target }
           return if children.empty?
@@ -1040,7 +1141,7 @@ module Homebrew
           FileUtils.mv children, target
         when "copy"
           source = resolve_step_source(step)
-          target = resolve_path(step_path(step, "target"))
+          target = resolve_step_path(step, "target")
           target.dirname.mkpath
           destination = step_destination(source, target)
           overwrite = step["overwrite"] != false
@@ -1077,7 +1178,7 @@ module Homebrew
         when "inreplace"
           require "utils/inreplace"
 
-          path = resolve_path(step_path(step, "path"))
+          path = resolve_step_path(step, "path")
           before = expand_template_tokens(step_string(step, "before"))
           after = expand_template_tokens(step_string(step, "after"))
           regexp_options = T.cast(step["regexp_options"], T.nilable(Integer))
@@ -1086,8 +1187,8 @@ module Homebrew
                                      audit_result: step["skip_audit"] != true,
                                      global:       step["first_only"] != true)
         when "link_dir"
-          source_dir = resolve_path(step_path(step, "source"))
-          target_dir = resolve_path(step_path(step, "target"))
+          source_dir = resolve_step_path(step, "source")
+          target_dir = resolve_step_path(step, "target")
           source_dir.find do |source|
             link_target = target_dir/source.relative_path_from(source_dir)
             next if source.basename.to_s == ".DS_Store"
@@ -1101,15 +1202,15 @@ module Homebrew
             end
           end
         when "link_children"
-          target_dir = resolve_path(step_path(step, "target"))
+          target_dir = resolve_step_path(step, "target")
           target_dir.mkpath
           link_prefix = expand_template_tokens(step["prefix"].to_s)
           link_suffix = expand_template_tokens(step["suffix"].to_s)
-          resolve_path(step_path(step, "source")).each_child do |source|
+          resolve_step_path(step, "source").each_child do |source|
             target_dir.install_symlink source => "#{link_prefix}#{source.basename}#{link_suffix}"
           end
         when "symlink"
-          target = resolve_path(step_path(step, "target"))
+          target = resolve_step_path(step, "target")
           if step["source_glob"] == true
             sources = expand_path_glob(step_path(step, "source"))
             return if sources.empty?
@@ -1128,108 +1229,14 @@ module Homebrew
           content = T.cast(step["content"], T.nilable(String))
           raise ArgumentError, "install step write requires content" if content.nil?
 
-          path = resolve_path(step_path(step, "path"))
+          path = resolve_step_path(step, "path")
           if step["overwrite"] == true || !path.exist?
             path.dirname.mkpath
             path.atomic_write(expand_template_tokens(content))
           end
-        when "run"
-          run_serialised_command(step)
-        when "terminate_process"
-          run_terminate_process(step)
-        when "change_dylib_id"
-          Homebrew::InstallSteps.change_dylib_id(
-            resolve_path(step_path(step, "source")),
-            expand_template_tokens(step_string(step, "id")),
-            resolve_source: step["resolve_source"] == true,
-          )
-        when "warn"
-          opoo expand_template_tokens(step_string(step, "message"))
-        when "configure_gcc_runtime"
-          run_configure_gcc_runtime
-        when "install_gzipped_executable"
-          run_install_gzipped_executable(step)
-        when "configure_glibc_runtime"
-          run_configure_glibc_runtime
-        when "configure_clang_system"
-          run_configure_clang_system
-        when "configure_php"
-          run_configure_php
-        when "bootstrap_cpython"
-          run_bootstrap_cpython
-        when "bootstrap_pypy"
-          run_bootstrap_pypy(step_string(step, "abi_version"))
-        when "set_permissions"
-          run_set_permissions(step)
-        when "set_ownership"
-          run_set_ownership(step)
-        when "compile_gsettings_schemas"
-          run_formula_tool("glib", "glib-compile-schemas", resolve_path(step_path(step, "path")))
-        when "gio_querymodules"
-          run_formula_tool("glib", "gio-querymodules", resolve_path(step_path(step, "path")))
-        when "gdk_pixbuf_query_loaders"
-          run_formula_tool("gdk-pixbuf", "gdk-pixbuf-query-loaders", "--update-cache")
-        when "gtk_update_icon_cache"
-          require "utils/path"
-          if Utils::Path.formula_any_version_installed?("gtk4")
-            run_formula_tool("gtk4", "gtk4-update-icon-cache", "-q", "-t", "-f",
-                             resolve_path(step_path(step, "path")))
-          else
-            run_formula_tool("gtk+3", "gtk3-update-icon-cache", "-q", "-t", "-f",
-                             resolve_path(step_path(step, "path")))
-          end
-        when "update_mime_database"
-          run_formula_tool("shared-mime-info", "update-mime-database", resolve_path(step_path(step, "path")))
-        when "update_desktop_database"
-          run_formula_tool("desktop-file-utils", "update-desktop-database", resolve_path(step_path(step, "path")))
-        when "delete_keychain_certificate"
-          certificate_hash = nil
-          if step.key?("matching_certificate")
-            certificate = resolve_path(step_path(step, "matching_certificate"))
-            return unless certificate.exist?
-
-            certificate_hash = run_command_output("/usr/bin/openssl", "x509", "-fingerprint", "-sha256", "-noout",
-                                                  "-in", certificate)
-                               .lines
-                               .first
-                               .to_s
-                               .split("=", 2)[1]
-                               .to_s
-                               .delete(":")
-                               .strip
-                               .upcase
-            return if certificate_hash.blank?
-          end
-
-          certificate_hashes = run_command_output(
-            "/usr/bin/security", "find-certificate", "-a", "-c", step_string(step, "name"), "-Z",
-            sudo: true
-          ).lines.filter_map { |line| line[/\ASHA-256 hash:\s*(\S+)/, 1]&.upcase }
-
-          if certificate_hash
-            run_command "/usr/bin/security", "delete-certificate", "-Z", certificate_hash, sudo: true if
-              certificate_hashes.include?(certificate_hash)
-          else
-            certificate_hashes.each do |matching_certificate_hash|
-              run_command "/usr/bin/security", "delete-certificate", "-Z", matching_certificate_hash, sudo: true
-            end
-          end
         else
-          raise ArgumentError, "unknown install step: #{step.fetch("type")}"
+          raise ArgumentError, "unknown file step: #{step.fetch("type")}"
         end
-      end
-
-      sig { params(step: Step).returns(T::Boolean) }
-      def step_guards_match?(step)
-        if step["type"] == "move" && context_value(:temp)
-          source = resolve_path(step_path(step, "source"))
-          if temporary_backup_marker(source)&.exist? && !source.exist? && !source.symlink?
-            raise "Expected cask backup is missing:\n#{source}"
-          end
-        end
-
-        guards = T.cast(step["guards"], T.nilable(PathSpecs))
-        guards.nil? || guards.all? { |guard| guard_matches?(guard) }
       end
 
       sig { params(path: Pathname).returns(T.nilable(Pathname)) }
@@ -1269,10 +1276,11 @@ module Homebrew
       def run_serialised_command(step)
         command = resolve_command(step_path(step, "command"))
         args = T.cast(step["args"], T.nilable(T::Array[String]))&.map { |arg| expand_template_tokens(arg) } || []
-        environment = T.cast(step["env"] || {}, PathSpec)
+        env = step["env"] || {}
+        environment = T.cast(env, PathSpec)
                        .transform_values { |value| expand_template_tokens(value.to_s) }
-        input = step.key?("stdin_path") ? resolve_path(step_path(step, "stdin_path")).read : []
-        working_directory = resolve_path(step_path(step, "chdir")) if step.key?("chdir")
+        input = step.key?("stdin_path") ? resolve_step_path(step, "stdin_path").read : []
+        working_directory = resolve_step_path(step, "chdir") if step.key?("chdir")
         result = @command.run(command, args:, sudo: step["sudo"] == true, env: environment, input:,
                                      must_succeed: step["allow_failure"] != true,
                                      print_stdout: step["print_stdout"] == true,
@@ -1282,7 +1290,7 @@ module Homebrew
         return unless step.key?("stdout_path")
         return unless result.success?
 
-        output_path = resolve_path(step_path(step, "stdout_path"))
+        output_path = resolve_step_path(step, "stdout_path")
         output_path.dirname.mkpath
         output_path.write(result.stdout)
       end
@@ -1300,7 +1308,8 @@ module Homebrew
           command = "/usr/bin/killall"
           args = [name]
         end
-        attempts = T.cast(step["attempts"] || 1, Integer)
+        attempts = step["attempts"] || 1
+        attempts = T.cast(attempts, Integer)
 
         begin
           run_command command, *args, sudo: step["sudo"] == true
@@ -1384,7 +1393,7 @@ module Homebrew
         return if step.fetch("type") != "symlink"
         return if step["uninstall"] != true
 
-        target = resolve_path(step_path(step, "target"))
+        target = resolve_step_path(step, "target")
         return unless target.symlink?
         return if read_symlink(target, step) != Pathname(link_source(step_path(step, "source")))
 
@@ -1410,7 +1419,7 @@ module Homebrew
           raise ArgumentError, "unknown data directory initialiser: #{using}"
         end
 
-        path = resolve_path(step_path(step, "path"))
+        path = resolve_step_path(step, "path")
         path.mkpath
         return if ENV["HOMEBREW_GITHUB_ACTIONS"].present?
         return if (path/marker).exist?
@@ -1436,38 +1445,34 @@ module Homebrew
       sig { params(content: String).returns(String) }
       def expand_template_tokens(content)
         content.gsub(/\{\{([A-Za-z_][\w.]*)\}\}/) do |match|
-          value = template_token_value(match.delete_prefix("{{").delete_suffix("}}"))
+          token = match.delete_prefix("{{").delete_suffix("}}")
+          value = case token
+          when "HOMEBREW_BREW_FILE"
+            HOMEBREW_BREW_FILE
+          when "HOMEBREW_CELLAR"
+            HOMEBREW_CELLAR
+          when "HOMEBREW_PREFIX"
+            HOMEBREW_PREFIX
+          when "formula_name"
+            context_value(:name)&.to_s
+          when "name"
+            context_name
+          when "arch"
+            context_arch
+          when "token"
+            context_value(:token)&.to_s
+          when "user"
+            ENV.fetch("USER")
+          when "version"
+            context_version
+          when "version.major"
+            context_version_major
+          when "version.major_minor"
+            context_version_major_minor
+          else
+            root_path(token, nil) if CONTENT_PATH_TOKENS.include?(token)
+          end
           value.nil? ? match : value.to_s
-        end
-      end
-
-      sig { params(token: String).returns(T.nilable(TemplateTokenValue)) }
-      def template_token_value(token)
-        case token
-        when "HOMEBREW_BREW_FILE"
-          HOMEBREW_BREW_FILE
-        when "HOMEBREW_CELLAR"
-          HOMEBREW_CELLAR
-        when "HOMEBREW_PREFIX"
-          HOMEBREW_PREFIX
-        when "formula_name"
-          context_value(:name)&.to_s
-        when "name"
-          context_name
-        when "arch"
-          context_arch
-        when "token"
-          context_value(:token)&.to_s
-        when "user"
-          ENV.fetch("USER")
-        when "version"
-          context_version
-        when "version.major"
-          context_version_major
-        when "version.major_minor"
-          context_version_major_minor
-        else
-          root_path(token, nil) if CONTENT_PATH_TOKENS.include?(token)
         end
       end
 
@@ -1484,6 +1489,11 @@ module Homebrew
       sig { params(step: Step).returns(T::Array[Pathname]) }
       def existing_step_paths(step)
         step_paths(step, "paths").flat_map { |spec| expand_path_glob(spec) }.select(&:exist?)
+      end
+
+      sig { params(step: Step, key: String).returns(Pathname) }
+      def resolve_step_path(step, key)
+        resolve_path(step_path(step, key))
       end
 
       sig { params(step: Step).returns(Pathname) }
@@ -1626,7 +1636,10 @@ module Homebrew
       sig { params(base: String).returns(Pathname) }
       def context_path(base)
         method = base.to_sym
-        value = context_value(method) || context_config_value(method)
+        value = context_value(method) || begin
+          config = context_value(:config)
+          config.public_send(method) if config.respond_to?(method)
+        end
         raise ArgumentError, "unknown install step base: #{base}" if value.nil?
 
         Pathname(value.to_s)
@@ -1649,12 +1662,6 @@ module Homebrew
       sig { params(method: Symbol).returns(T.nilable(Object)) }
       def context_value(method)
         @context.public_send(method) if @context.respond_to?(method)
-      end
-
-      sig { params(method: Symbol).returns(T.nilable(Object)) }
-      def context_config_value(method)
-        config = context_value(:config)
-        config.public_send(method) if config.respond_to?(method)
       end
 
       sig { params(command: SystemCommandArg, args: SystemCommandArg, sudo: T::Boolean).void }

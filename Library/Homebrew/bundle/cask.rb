@@ -42,14 +42,24 @@ module Homebrew
         }
         # rubocop:enable Sorbet/AllowIncompatibleOverride
         def install_verb(name, options = {})
+          return "Reinstalling" if cask_tap_changed?(name, options)
+          return "Pinning" if pin_needed?(name, options)
           return "Installing" if !cask_installed?(name) || !upgrading?(false, name, options)
 
           "Upgrading"
         end
 
-        sig { override.params(name: String, no_upgrade: T::Boolean, verbose: T::Boolean, options: T.untyped).returns(T::Boolean) }
+        sig {
+          override
+            .params(name: String, no_upgrade: T::Boolean, verbose: T::Boolean, options: Homebrew::Bundle::EntryOption)
+            .returns(T::Boolean)
+        }
         def preinstall!(name, no_upgrade: false, verbose: false, **options)
+          return true if cask_tap_changed?(name, options)
+
           if cask_installed?(name) && !upgrading?(no_upgrade, name, options)
+            return true if pin_needed?(name, options)
+
             puts "Skipping install of #{name} cask. It is already installed." if verbose
             return false
           end
@@ -59,7 +69,7 @@ module Homebrew
 
         sig {
           override.params(name: String, preinstall: T::Boolean, no_upgrade: T::Boolean, verbose: T::Boolean,
-                          force: T::Boolean, options: T.untyped).returns(T::Boolean)
+                          force: T::Boolean, options: Homebrew::Bundle::EntryOption).returns(T::Boolean)
         }
         def install!(name, preinstall: true, no_upgrade: false, verbose: false, force: false, **options)
           return true unless preinstall
@@ -70,12 +80,22 @@ module Homebrew
           # cannot be meaningfully trusted.
           Homebrew::Trust.trust!(:cask, full_name) if options[:trusted] && Utils.full_name?(full_name)
 
-          install_result = if cask_installed?(name) && upgrading?(no_upgrade, name, options)
+          tap_changed = cask_tap_changed?(name, options)
+          if tap_changed && casks.any? { |cask| cask.to_s == name && cask.pinned? }
+            onoe "#{name} is pinned. Run `brew unpin --cask #{name}` before changing taps."
+            return false
+          end
+
+          pin_only = !tap_changed && cask_installed?(name) && !upgrading?(no_upgrade, name, options)
+          install_result = if pin_only
+            true
+          elsif !tap_changed && cask_installed?(name)
             status = "#{options[:greedy] ? "may not be" : "not"} up-to-date"
             puts "Upgrading #{name} cask. It is installed but #{status}." if verbose
             Bundle.brew("upgrade", "--cask", full_name, verbose:)
           else
-            args = options.fetch(:args, []).filter_map do |k, v|
+            cask_args = options.fetch(:args, {})
+            args = (cask_args.is_a?(Hash) ? cask_args : {}).filter_map do |k, v|
               case v
               when TrueClass
                 "--#{k}"
@@ -91,9 +111,9 @@ module Homebrew
             args.uniq!
 
             with_args = " with #{args.join(" ")}" if args.present?
-            puts "Installing #{name} cask#{with_args}. It is not currently installed." if verbose
+            puts "#{tap_changed ? "Reinstalling" : "Installing"} #{full_name} cask#{with_args}." if verbose
 
-            if Bundle.brew("install", "--cask", full_name, *args, verbose:)
+            if Bundle.brew(tap_changed ? "reinstall" : "install", "--cask", full_name, *args, verbose:)
               installed_casks << name
               true
             else
@@ -103,24 +123,50 @@ module Homebrew
           result = install_result
 
           if cask_installed?(name)
-            postinstall_result = postinstall_change_state!(name:, options:, verbose:)
-            result &&= postinstall_result
+            pin_result = pin_change_state!(name:, full_name:, options:, verbose:)
+            result &&= pin_result
+
+            unless pin_only
+              postinstall_result = postinstall_change_state!(name:, options:, verbose:)
+              result &&= postinstall_result
+            end
+          end
+
+          if tap_changed && install_result
+            ::Cask::Tab.clear_cache
+            reset!
           end
 
           result
         end
 
-        sig { params(name: String, no_upgrade: T::Boolean, options: T.untyped).returns(T::Boolean) }
+        sig {
+          params(name: String, no_upgrade: T::Boolean, options: Homebrew::Bundle::EntryOption).returns(T::Boolean)
+        }
         def installable_or_upgradable?(name, no_upgrade: false, **options)
           !cask_installed?(name) || upgrading?(no_upgrade, name, options)
         end
 
         sig { params(cask: String, no_upgrade: T::Boolean).returns(T::Boolean) }
         def cask_installed_and_up_to_date?(cask, no_upgrade: false)
+          return false if cask_tap_changed?(cask)
           return false unless cask_installed?(cask)
           return true if no_upgrade
 
           !cask_upgradable?(cask)
+        end
+
+        sig { params(name: String, options: Homebrew::Bundle::EntryOptions).returns(T::Boolean) }
+        def cask_tap_changed?(name, options = {})
+          full_name = options.fetch(:full_name, name)
+          return false unless full_name.is_a?(String)
+          return false unless Utils.full_name?(full_name)
+
+          require "cask/cask_loader"
+          return false unless (token_tap_type = ::Cask::CaskLoader.tap_cask_token_type(full_name, warn: false))
+
+          token, tap, = token_tap_type
+          casks.any? { |cask| cask.to_s == token && cask.tap != tap }
         end
 
         sig { params(cask: String, array: T::Array[String]).returns(T::Boolean) }
@@ -147,6 +193,13 @@ module Homebrew
         sig { params(cask: String).returns(T::Boolean) }
         def cask_upgradable?(cask)
           cask_in_array?(cask, outdated_casks)
+        end
+
+        sig { params(name: String, options: Homebrew::Bundle::EntryOptions).returns(T::Boolean) }
+        def pin_needed?(name, options)
+          return false if options[:pin] != true || !cask_installed?(name)
+
+          casks.none? { |cask| cask.to_s == name && cask.pinned? }
         end
 
         sig { returns(T::Array[String]) }
@@ -190,6 +243,7 @@ module Homebrew
             description = "# #{cask.desc}\n" if describe && cask.desc.present?
             config = ", args: { #{explicit_s(cask.config)} }" if cask.config.present? && cask.config.explicit.present?
             caskline = "#{description}cask \"#{cask.full_name}\"#{config}"
+            caskline += ", pin: true" if cask.pinned?
             caskline += ", trusted: true" if trusted_casks.include?(cask.full_name)
             caskline
           end.join("\n")
@@ -217,13 +271,16 @@ module Homebrew
           end
         end
 
-        sig { params(cask_list: T::Array[String]).returns(T::Array[String]) }
-        def formula_dependencies(cask_list)
+        # Returns direct formula dependencies, preferring installed casks.
+        # Recursive queries include all declared formula dependencies from current cask
+        # definitions and raise if a cask is unavailable.
+        sig { params(cask_list: T::Array[String], recursive: T::Boolean).returns(T::Array[String]) }
+        def formula_dependencies(cask_list, recursive: false)
           return [] if cask_list.blank?
 
           require "cask/cask_loader"
 
-          installed_cask_objects = casks
+          installed_cask_objects = recursive ? [] : casks
           cask_list.flat_map do |cask_name|
             cask = installed_cask_objects.find do |installed_cask|
               cask_name == installed_cask.to_s || cask_name == installed_cask.full_name
@@ -231,11 +288,20 @@ module Homebrew
             cask ||= begin
               ::Cask::CaskLoader.load(cask_name)
             rescue ::Cask::CaskUnavailableError
+              raise if recursive
+
               nil
             end
             next unless cask
+            next cask.depends_on[:formula] unless recursive
 
-            cask.depends_on[:formula]
+            require "bundle/brew"
+            require "formula"
+            require "utils/topological_hash"
+
+            Brew.formula_names_with_dependencies(
+              ::Utils::TopologicalHash.graph_package_dependencies(cask).keys.grep(Formula),
+            )
           end.compact
         end
 
@@ -243,11 +309,22 @@ module Homebrew
 
         sig { params(no_upgrade: T::Boolean, name: String, options: Homebrew::Bundle::EntryOptions).returns(T::Boolean) }
         def upgrading?(no_upgrade, name, options)
-          return false if no_upgrade
+          return false if no_upgrade || options[:pin] == true
           return true if cask_upgradable?(name)
           return false unless options[:greedy]
 
           cask_is_outdated_using_greedy?(name)
+        end
+
+        sig {
+          params(name: String, full_name: String, options: Homebrew::Bundle::EntryOptions,
+                 verbose: T::Boolean).returns(T::Boolean)
+        }
+        def pin_change_state!(name:, full_name:, options:, verbose:)
+          return true unless pin_needed?(name, options)
+
+          puts "Pinning #{name} cask." if verbose
+          Bundle.brew("pin", "--cask", full_name, verbose:)
         end
 
         sig { params(name: String, options: Homebrew::Bundle::EntryOptions, verbose: T::Boolean).returns(T::Boolean) }
@@ -270,6 +347,11 @@ module Homebrew
             "#{key}: \"#{value.to_s.sub(/^#{Dir.home}/, "~")}\""
           end.join(", ")
         end
+      end
+
+      sig { override.params(entries: T::Array[Dsl::Entry]).returns(T::Array[Object]) }
+      def format_checkable(entries)
+        checkable_entries(entries).map { |entry| entry.options.fetch(:full_name, entry.name).to_s.downcase }
       end
 
       sig { override.params(cask: Object, no_upgrade: T::Boolean).returns(T::Boolean) }

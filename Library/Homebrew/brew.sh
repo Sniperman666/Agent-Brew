@@ -7,13 +7,6 @@
 # shellcheck disable=SC2154
 source "${HOMEBREW_LIBRARY}/Homebrew/utils/os.sh"
 
-# Prevent other staff members from modifying new files, including subprocess output.
-# Keep in sync with Homebrew/install's install.sh and package/scripts/postinstall.
-if [[ -n "${HOMEBREW_MACOS}" && "$(id -gn)" == staff && " $(id -Gn) " != *" admin "* ]]
-then
-  umask go-w
-fi
-
 realpath() {
   (cd "$1" &>/dev/null && pwd -P)
 }
@@ -146,6 +139,14 @@ case "$@" in
     ;;
 esac
 
+# Prevent other staff members from modifying new files, including subprocess output.
+# Keep in sync with Homebrew/install's install.sh and package/scripts/postinstall.
+# This forks `id` twice so keep it below the read-only commands above.
+if [[ -n "${HOMEBREW_MACOS}" && "$(id -gn)" == staff && " $(id -Gn) " != *" admin "* ]]
+then
+  umask go-w
+fi
+
 # commands that take a single or no arguments and need to write to HOMEBREW_PREFIX.
 # HOMEBREW_LIBRARY set by bin/brew
 # shellcheck disable=SC2154
@@ -165,6 +166,20 @@ esac
 #####
 
 source "${HOMEBREW_LIBRARY}/Homebrew/utils.sh"
+
+# Bash arithmetic evaluates names and array subscripts in a value, so keep
+# numeric variables only as decimal integers. `10#` reads a leading zero as
+# decimal rather than octal, so later arithmetic can use them directly.
+for VAR in HOMEBREW_API_AUTO_UPDATE_SECS HOMEBREW_AUTO_UPDATE_SECS HOMEBREW_COMMAND_DEPTH HOMEBREW_CURL_RETRIES
+do
+  if [[ "${!VAR:-}" =~ ^[0-9]+$ ]]
+  then
+    export "${VAR}=$((10#${!VAR}))"
+  else
+    unset "${VAR}"
+  fi
+done
+unset VAR
 
 check-run-command-as-root() {
   [[ "${EUID}" == 0 ]] || return
@@ -279,7 +294,7 @@ export USER="${USER:-$(id -un)}"
 
 # A depth of 1 means this command was directly invoked by a user.
 # Higher depths mean this command was invoked by another Homebrew command.
-export HOMEBREW_COMMAND_DEPTH="$((HOMEBREW_COMMAND_DEPTH + 1))"
+export HOMEBREW_COMMAND_DEPTH="$((${HOMEBREW_COMMAND_DEPTH:-0} + 1))"
 
 source "${HOMEBREW_LIBRARY}/Homebrew/utils/curl.sh"
 source "${HOMEBREW_LIBRARY}/Homebrew/utils/git.sh"
@@ -395,6 +410,7 @@ export HOMEBREW_SYSTEM_CURL_TOO_OLD
 export HOMEBREW_CURL_SUPPORTS_ETAGS
 export HOMEBREW_GIT
 export HOMEBREW_MINIMUM_CURL_VERSION
+export HOMEBREW_CURL_HEADER_FILE_MIN_VERSION
 export HOMEBREW_MINIMUM_GIT_VERSION
 export HOMEBREW_LINUX_MINIMUM_GLIBC_VERSION
 export HOMEBREW_PHYSICAL_PROCESSOR
@@ -460,7 +476,7 @@ HOMEBREW_ARG_COUNT="$#"
 HOMEBREW_COMMAND="$1"
 shift
 # If you are going to change anything in below case statement,
-# be sure to also update HOMEBREW_INTERNAL_COMMAND_ALIASES hash in commands.rb
+# be sure to also update HOMEBREW_INTERNAL_COMMAND_ALIASES hash in command_constants.rb
 # doesn't need a default case as other arguments handled elsewhere.
 # shellcheck disable=SC2249
 case "${HOMEBREW_COMMAND}" in
@@ -485,7 +501,7 @@ case "${HOMEBREW_COMMAND}" in
   x) HOMEBREW_COMMAND="exec" ;;
 esac
 
-# Keep in sync with `Commands.internal_cmd_name?` in `commands.rb`.
+# Keep in sync with `Commands.valid_cmd_name?` in `commands.rb`.
 if [[ "${HOMEBREW_COMMAND}" == */* || "${HOMEBREW_COMMAND}" == "." || "${HOMEBREW_COMMAND}" == ".." ]]
 then
   odie "Unknown command: brew ${HOMEBREW_COMMAND}"
@@ -600,6 +616,8 @@ then
   export HOMEBREW_SORBET_RUNTIME="1"
 fi
 
+unset HOMEBREW_BASH_COMMAND
+
 if [[ -z "${HOMEBREW_FORCE_RUBY_COMMAND:-}" && -f "${HOMEBREW_LIBRARY}/Homebrew/cmd/${HOMEBREW_COMMAND}.sh" ]]
 then
   HOMEBREW_BASH_COMMAND="${HOMEBREW_LIBRARY}/Homebrew/cmd/${HOMEBREW_COMMAND}.sh"
@@ -649,9 +667,6 @@ then
 else
   export HOMEBREW_GITHUB_PACKAGES_AUTH="Bearer QQ=="
 fi
-
-# Remove internal variables
-unset HOMEBREW_INTERNAL_ALLOW_PACKAGES_FROM_PATHS
 
 if [[ -n "${HOMEBREW_BASH_COMMAND}" ]]
 then

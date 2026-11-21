@@ -55,6 +55,13 @@ module Utils
 
             gh auth login
         EOS
+      rescue Homebrew::Attestation::RateLimitExceededError
+        raise CannotInstallFormulaError, <<~EOS
+          The bottle for #{bottle.name} could not be verified.
+
+          Attestation verification could not complete because the GitHub API rate
+          limit was exceeded. Please try again later.
+        EOS
       rescue Homebrew::Attestation::UnsupportedTapError => e
         opoo <<~EOS
           Skipping attestation verification for #{bottle.name}.
@@ -74,6 +81,12 @@ module Utils
           #{e}
         EOS
       end
+    rescue CannotInstallFormulaError => e
+      raise CannotInstallFormulaError, <<~EOS
+        #{e.message.chomp}
+
+        To skip attestation verification, set `HOMEBREW_NO_VERIFY_ATTESTATIONS=1`.
+      EOS
     end
   end
 end

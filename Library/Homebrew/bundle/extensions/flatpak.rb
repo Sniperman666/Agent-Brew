@@ -79,7 +79,9 @@ module Homebrew
           end
           flatpak = flatpak.to_s
 
-          success = T.let(true, T::Boolean)
+          upgrades, entries = entries.partition { |entry| package_installed?(entry.name) }
+          success = upgrades.empty? || Bundle.system(flatpak, "update", "-y", "--noninteractive",
+                                                     *upgrades.map(&:name), verbose:)
           entries.group_by { |entry| [entry.options.fetch(:remote, "flathub"), entry.options[:url]] }
                  .each do |(remote, url), remote_entries|
             remote = T.cast(remote, String)
@@ -97,15 +99,10 @@ module Homebrew
           return remote_urls if remote_urls
 
           @remote_urls = if (flatpak = package_manager_executable)
-            output = Utils.popen_read_text(flatpak, "remote-list", "--system", "--columns=name,url",
-                                           err: File::NULL).chomp
+            output = command_output(flatpak, args: ["remote-list", "--system", "--columns=name,url"])
             urls = {}
             output.split("\n").each do |line|
-              parts = line.strip.split("\t")
-              next if parts.size < 2
-
-              name = parts[0]
-              url = parts[1]
+              name, url = line.strip.split("\t")
               urls[name] = url if name && url
             end
             urls
@@ -124,21 +121,16 @@ module Homebrew
             # List applications with their origin remote
             # Using --app to filter applications only
             # Using --columns=application,origin to get app IDs and their remotes
-            output = Utils.popen_read_text(flatpak, "list", "--app", "--columns=application,origin",
-                                           err: File::NULL).chomp
+            output = command_output(flatpak, args: ["list", "--app", "--columns=application,origin"])
 
             packages = output.split("\n").filter_map do |line|
-              parts = line.strip.split("\t")
-              name = parts[0]
-              next if parts.empty? || name.nil? || name.empty?
+              name, remote = line.strip.split("\t")
+              next if name.nil?
 
-              remote = parts[1] || "flathub"
-              package = T.let({ name:, remote:, remote_url: T.let(nil, T.nilable(String)) }, Package)
-              remote_url = remote_urls[remote]
-              package[:remote_url] = remote_url
-              package
+              remote ||= "flathub"
+              { name:, remote:, remote_url: remote_urls[remote] }
             end
-            packages.sort_by { |pkg| pkg[:name].to_s }
+            packages.sort_by { |pkg| pkg[:name] }
           end
           return [] if @packages_with_remotes.nil?
 
@@ -159,6 +151,15 @@ module Homebrew
           return installed_packages if installed_packages
 
           @installed_packages = packages_with_remotes.dup
+        end
+
+        sig {
+          override.params(name: String, with: T.nilable(T::Array[String]), source: T.nilable(String)).returns(T::Boolean)
+        }
+        def package_outdated?(name, with: nil, source: nil)
+          command_output(package_manager_executable!,
+                         args: ["remote-ls", "--app", "--updates", "--columns=application"])
+            .lines(chomp: true).include?(name)
         end
 
         sig { override.params(package: Object).returns(String) }
@@ -206,13 +207,14 @@ module Homebrew
         }
         def preinstall!(name, with: nil, no_upgrade: false, verbose: false, remote: "flathub", url: nil, **_options)
           _ = with
-          _ = no_upgrade
           _ = url
 
           return true unless package_manager_installed?
 
           # Check if package is installed at all (regardless of remote)
           if package_installed?(name)
+            return true if !no_upgrade && package_outdated?(name)
+
             puts "Skipping install of #{name} Flatpak. It is already installed." if verbose
             return false
           end
@@ -247,6 +249,9 @@ module Homebrew
             return false
           end
           flatpak = flatpak.to_s
+          if package_installed?(name)
+            return Bundle.system(flatpak, "update", "-y", "--noninteractive", name, verbose:)
+          end
 
           # 3-tier remote handling:
           # - Tier 1: no URL → use named remote (default: flathub)
@@ -281,7 +286,7 @@ module Homebrew
           return false unless Bundle.system(flatpak, "install", "-y", "--system", actual_remote, name, verbose:)
 
           package = { name:, remote: actual_remote, remote_url: url }
-          packages_with_remotes = T.let(@packages_with_remotes || [], T::Array[Package])
+          packages_with_remotes = @packages_with_remotes || []
           packages_with_remotes << package
           @packages_with_remotes = packages_with_remotes
           @installed_packages = packages_with_remotes.dup
@@ -295,18 +300,22 @@ module Homebrew
           return false unless Bundle.system(flatpak, "install", "-y", "--system", url, verbose:)
 
           # Get the actual remote name used by Flatpak
-          output = Utils.popen_read_text(flatpak, "list", "--app", "--columns=application,origin",
-                                         err: File::NULL).chomp
-          installed = output.split("\n").find { |line| line.start_with?(name) }
-          actual_remote = installed ? installed.split("\t")[1] : "#{name}-origin"
+          output = command_output(flatpak, args: ["list", "--app", "--columns=application,origin"])
+          installed_line = output.each_line(chomp: true).find { |line| line.start_with?(name) }
+          _application, actual_remote = installed_line&.split("\t")
           actual_remote ||= "#{name}-origin"
           package = { name:, remote: actual_remote, remote_url: nil }
-          packages_with_remotes = T.let(@packages_with_remotes || [], T::Array[Package])
+          packages_with_remotes = @packages_with_remotes || []
           packages_with_remotes << package
           @packages_with_remotes = packages_with_remotes
           @installed_packages = packages_with_remotes.dup
           @packages = packages_with_remotes.map { |pkg| pkg[:name] }
           true
+        rescue ErrorDuringExecution
+          reset!
+          opoo "Flatpak installation succeeded, but inventory refresh failed. " \
+               "Run Bundle again to rediscover installed applications."
+          raise
         end
 
         # Generate a single-app remote name (Tier 2)
@@ -356,11 +365,10 @@ module Homebrew
         # Get URL for an existing remote, or nil if not found
         sig { params(flatpak: String, remote_name: String).returns(T.nilable(String)) }
         def get_remote_url(flatpak, remote_name)
-          output = Utils.popen_read_text(flatpak, "remote-list", "--system", "--columns=name,url",
-                                         err: File::NULL).chomp
-          output.split("\n").each do |line|
-            parts = line.split("\t")
-            return parts[1] if parts[0] == remote_name
+          output = command_output(flatpak, args: ["remote-list", "--system", "--columns=name,url"])
+          output.each_line(chomp: true) do |line|
+            name, url = line.split("\t")
+            return url if name == remote_name
           end
           nil
         end
@@ -423,21 +431,18 @@ module Homebrew
 
       sig { override.params(package: Object, no_upgrade: T::Boolean).returns(String) }
       def failure_reason(package, no_upgrade:)
-        _ = no_upgrade
-
         name = if package.is_a?(Hash)
           package[:name]
         else
           package
         end
-        "#{self.class.check_label} #{name} needs to be installed."
+        "#{self.class.check_label} #{name} needs to be " \
+          "#{(!no_upgrade && installed_and_up_to_date?(package, no_upgrade: true)) ? "upgraded" : "installed"}."
       end
 
       sig { override.params(package: Object, no_upgrade: T::Boolean).returns(T::Boolean) }
       def installed_and_up_to_date?(package, no_upgrade: false)
-        _ = no_upgrade
-
-        return self.class.package_installed?(T.cast(package, String)) unless package.is_a?(Hash)
+        return super unless package.is_a?(Hash)
 
         flatpak = package
         name = T.cast(flatpak[:name], String)
@@ -452,7 +457,7 @@ module Homebrew
         actual_remote = if url.blank? && remote.start_with?("http://", "https://")
           # Tier 2: URL only - resolve to single-app remote name
           # (.flatpakref - check by name only since remote name varies)
-          return self.class.package_installed?(name) if remote.end_with?(".flatpakref")
+          return super(name, no_upgrade:) if remote.end_with?(".flatpakref")
 
           self.class.generate_single_app_remote_name(name)
         else
@@ -460,7 +465,8 @@ module Homebrew
           remote
         end
 
-        self.class.package_installed?(name, remote: actual_remote)
+        self.class.package_installed?(name, remote: actual_remote) &&
+          (no_upgrade || !self.class.package_outdated?(name))
       end
     end
   end

@@ -66,7 +66,12 @@ module Homebrew
           when Formula
             os_arch_combinations.each do |os, arch|
               SimulateSystem.with(os:, arch:) do
-                print_formula_cache(Formulary.factory(ref), os:, arch:)
+                formula = if ref.is_a?(Pathname)
+                  Formulary.from_path(ref)
+                else
+                  Formulary.factory(ref)
+                end
+                print_formula_cache(formula, os:, arch:)
               end
             end
           when Cask::Cask
@@ -84,7 +89,7 @@ module Homebrew
                 formula_or_cask.platform_supported?(tag, installable: formula_or_cask.loaded_from_api?)
               end
               if supported
-                print_cask_cache(formula_or_cask)
+                puts Cask::Download.new(formula_or_cask).downloader.cached_location
               else
                 opoo "Cask #{formula_or_cask} is not supported on os #{os} and arch #{arch}"
               end
@@ -124,11 +129,6 @@ module Homebrew
         else
           puts formula.cached_download
         end
-      end
-
-      sig { params(cask: Cask::Cask).void }
-      def print_cask_cache(cask)
-        puts Cask::Download.new(cask).downloader.cached_location
       end
     end
   end

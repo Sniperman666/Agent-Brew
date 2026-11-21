@@ -32,12 +32,14 @@ class LinkageChecker
     params(
       keg: Keg, formula: T.nilable(Formula),
       cache_db: CacheStoreDatabase[String, T::Hash[T.any(String, Symbol), T.anything]],
-      rebuild_cache: T::Boolean
+      rebuild_cache: T::Boolean, stop_at_untrusted: T::Boolean
     ).void
   }
-  def initialize(keg, formula = nil, cache_db:, rebuild_cache: false)
+  def initialize(keg, formula = nil, cache_db:, rebuild_cache: false, stop_at_untrusted: false)
     @keg = keg
-    @formula = T.let(formula || resolve_formula(keg), T.nilable(Formula))
+    formula ||= resolve_formula(keg)
+    @formula = formula
+    @stop_at_untrusted = stop_at_untrusted
     @store = T.let(LinkageCacheStore.new(keg.to_s, cache_db), LinkageCacheStore)
 
     @system_dylibs    = T.let(Set.new, T::Set[String])
@@ -122,7 +124,7 @@ class LinkageChecker
 
   sig { params(dylib: String).returns(T.nilable(String)) }
   def dylib_to_dep(dylib)
-    dylib =~ %r{#{Regexp.escape(HOMEBREW_PREFIX)}/(?:opt|Cellar)/([\w+-.@]+)/}o
+    dylib =~ %r{#{Regexp.escape(HOMEBREW_PREFIX)}/(?:opt|Cellar)/(#{HOMEBREW_PACKAGE_NAME_REGEX.source})/}o
     Regexp.last_match(1)
   end
 
@@ -208,7 +210,16 @@ class LinkageChecker
         rescue NotAKegError
           @system_dylibs << dylib
         rescue Errno::ENOENT
-          next if harmless_broken_link?(dylib)
+          # Skip (and don't report) harmless broken links.
+          # libgcc_s_* is referenced by programs that use the Java Service Wrapper,
+          # and is harmless on x86(_64) machines
+          # dyld will fall back to Apple libc++ if LLVM's is not available.
+          next if [
+            "/usr/lib/libgcc_s_ppc64.1.dylib",
+            "/opt/local/lib/libgcc/libgcc_s.1.dylib",
+            # TODO: Report linkage with `/usr/lib/libc++.1.dylib` when this link is broken.
+            "#{HOMEBREW_PREFIX}/opt/llvm/lib/libc++.1.dylib",
+          ].include?(dylib)
 
           if (dep = dylib_to_dep(dylib))
             broken_dep = (@broken_deps[dep] ||= [])
@@ -216,7 +227,7 @@ class LinkageChecker
           elsif dylib_found_in_shared_cache?(dylib)
             # In macOS Big Sur and later, system libraries do not exist on-disk and instead exist in a cache.
             @system_dylibs << dylib
-          elsif !system_framework?(dylib) && !broken_dylibs_allowed?(file.to_s)
+          elsif !dylib.start_with?("/System/Library/Frameworks/") && !broken_dylibs_allowed?(file.to_s)
             @broken_dylibs << dylib
           end
         else
@@ -276,7 +287,8 @@ class LinkageChecker
       Utils.name_from_full_name(dep)
     end
 
-    recursive_deps = formula.runtime_formula_dependencies(undeclared: false)
+    recursive_deps = formula.runtime_formula_dependencies(undeclared:        false,
+                                                          stop_at_untrusted: @stop_at_untrusted)
                             .map(&:name)
 
     indirect_deps = []
@@ -304,7 +316,16 @@ class LinkageChecker
     sort_by_formula_full_name!(unexpected_linkage_deps)
 
     unnecessary_deps = declared_deps_full_names.reject do |full_name|
-      next true if Formula[full_name].bin.directory?
+      next true if @stop_at_untrusted && Dependency.new(full_name).untrusted?
+
+      dependency_formula = begin
+        Formula[full_name]
+      rescue Homebrew::UntrustedTapError
+        raise unless @stop_at_untrusted
+
+        next true
+      end
+      next true if dependency_formula.bin.directory?
 
       name = Utils.name_from_full_name(full_name)
       @brewed_dylibs.keys.map { |l| Utils.name_from_full_name(l) }.include?(name)
@@ -343,26 +364,6 @@ class LinkageChecker
         (a <=> b).to_i
       end
     end
-  end
-
-  # Whether or not dylib is a harmless broken link, meaning that it's
-  # okay to skip (and not report) as broken.
-  sig { params(dylib: String).returns(T::Boolean) }
-  def harmless_broken_link?(dylib)
-    # libgcc_s_* is referenced by programs that use the Java Service Wrapper,
-    # and is harmless on x86(_64) machines
-    # dyld will fall back to Apple libc++ if LLVM's is not available.
-    [
-      "/usr/lib/libgcc_s_ppc64.1.dylib",
-      "/opt/local/lib/libgcc/libgcc_s.1.dylib",
-      # TODO: Report linkage with `/usr/lib/libc++.1.dylib` when this link is broken.
-      "#{HOMEBREW_PREFIX}/opt/llvm/lib/libc++.1.dylib",
-    ].include?(dylib)
-  end
-
-  sig { params(dylib: String).returns(T::Boolean) }
-  def system_framework?(dylib)
-    dylib.start_with?("/System/Library/Frameworks/")
   end
 
   # Display a list of things.

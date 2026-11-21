@@ -16,6 +16,8 @@ class BottleSpecification
 
   RELOCATABLE_CELLARS = T.let([ANY_CELLAR, ANY_SKIP_RELOCATION_CELLAR].freeze, T::Array[Symbol])
 
+  SHA256_REGEX = /\A[a-f0-9]{64}\z/i
+
   sig { returns(T.nilable(Tap)) }
   attr_accessor :tap
 
@@ -31,6 +33,7 @@ class BottleSpecification
   sig { void }
   def initialize
     @rebuild = T.let(0, Integer)
+    @manifest_sha256 = T.let(nil, T.nilable(String))
     @repository = T.let(Homebrew::DEFAULT_REPOSITORY, String)
     @collector = T.let(Utils::Bottles::Collector.new, Utils::Bottles::Collector)
     @root_url_specs = T.let({}, T::Hash[Symbol, T.untyped])
@@ -40,6 +43,18 @@ class BottleSpecification
   sig { params(val: T.nilable(Integer)).returns(Integer) }
   def rebuild(val = nil)
     val.nil? ? @rebuild : @rebuild = val
+  end
+
+  # The SHA-256 of the GitHub Packages image index that lists every bottle
+  # in this block. The index is fetched by this digest, not by its mutable
+  # tag, and checked against it.
+  sig { params(val: T.nilable(String)).returns(T.nilable(String)) }
+  def manifest_sha256(val = nil)
+    return @manifest_sha256 if val.nil?
+
+    odie "Invalid manifest_sha256: #{val}" unless val.match?(SHA256_REGEX)
+
+    @manifest_sha256 = val.downcase
   end
 
   sig { params(var: T.nilable(String), specs: T::Hash[Symbol, T.untyped]).returns(String) }
@@ -65,7 +80,7 @@ class BottleSpecification
   def ==(other)
     case other
     when BottleSpecification
-      rebuild == other.rebuild && collector == other.collector &&
+      rebuild == other.rebuild && manifest_sha256 == other.manifest_sha256 && collector == other.collector &&
         root_url == other.root_url && root_url_specs == other.root_url_specs && tap == other.tap
     else false
     end
@@ -133,17 +148,21 @@ class BottleSpecification
   #  sha256 cellar: :any_skip_relocation, big_sur: "69489ae397e4645..."
   #  sha256 cellar: :any, monterey: "449de5ea35d0e94..."
   # end
+  # The JSON API also passes `manifest_sha256:`, the SHA-256 of that bottle's
+  # own GitHub Packages manifest, which is then fetched in place of the index.
   sig { params(hash: T::Hash[T.any(Symbol, String), T.any(String, Symbol)]).void }
   def sha256(hash)
-    sha256_regex = /^[a-f0-9]{64}$/i
+    manifest_sha256 = hash[:manifest_sha256]
 
     # find new `sha256 big_sur: "69489ae397e4645..."` format
     tag, digest = hash.find do |key, value|
+      next if key == :manifest_sha256
+
       # Don't use `odie` in this case. We want to be able to catch this exception
       # in runtime when getting committed version info in formula auditor
-      raise LegacyDSLError.new(:sha256, hash) if key.is_a?(String) && key.match?(sha256_regex) && value.is_a?(Symbol)
+      raise LegacyDSLError.new(:sha256, hash) if key.is_a?(String) && key.match?(SHA256_REGEX) && value.is_a?(Symbol)
 
-      key.is_a?(Symbol) && value.is_a?(String) && value.match?(sha256_regex)
+      key.is_a?(Symbol) && value.is_a?(String) && value.match?(SHA256_REGEX)
     end
 
     odie "Invalid sha256 hash: #{digest}" if !tag || !digest
@@ -152,7 +171,12 @@ class BottleSpecification
 
     cellar = hash[:cellar] || tag.default_cellar
 
-    collector.add(tag, checksum: Checksum.new(digest.to_s), cellar:)
+    if manifest_sha256
+      odie "Invalid manifest_sha256: #{manifest_sha256}" unless manifest_sha256.match?(SHA256_REGEX)
+
+      manifest_checksum = Checksum.new(manifest_sha256.to_s)
+    end
+    collector.add(tag, checksum: Checksum.new(digest.to_s), cellar:, manifest_checksum:)
   end
 
   sig {

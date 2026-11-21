@@ -115,12 +115,16 @@ module Homebrew
 
         conflicts "--build-from-source", "--force-bottle"
         conflicts "--ask", "--no-ask"
+        conflicts "--force", "--adopt"
 
         named_args [:formula, :cask], min: 1
       end
 
       sig { override.void }
       def run
+        args = self.args
+        force = args.force?
+        verbose = args.verbose?
         formulae = T.let([], T::Array[Formula])
         casks = T.let([], T::Array[Cask::Cask])
         unavailable_errors = T.let(
@@ -146,10 +150,7 @@ module Homebrew
             raise BuildFlagsError.new(["--build-from-source"], bottled: formulae.all?(&:bottled?))
           end
 
-          unless Homebrew::EnvConfig.developer?
-            opoo "building from source is not supported!"
-            puts "You're on your own. Failures are expected so don't create any issues, please!"
-          end
+          Install.warn_on_build_from_source
         end
 
         if Homebrew::EnvConfig.verify_attestations?
@@ -177,7 +178,7 @@ module Homebrew
               onoe "#{formula.full_name} is pinned. You must unpin it to reinstall."
               next
             end
-            Migrator.migrate_if_needed(formula, force: args.force?)
+            Migrator.migrate_if_needed(formula, force:)
             Homebrew::Reinstall.build_install_context(
               formula.latest_formula,
               flags:                      args.flags_only,
@@ -186,10 +187,10 @@ module Homebrew
               interactive:                args.interactive?,
               keep_tmp:                   args.keep_tmp?,
               debug_symbols:              args.debug_symbols?,
-              force:                      args.force?,
+              force:,
               debug:                      args.debug?,
               quiet:                      args.quiet?,
-              verbose:                    args.verbose?,
+              verbose:,
               git:                        args.git?,
             )
           end
@@ -211,10 +212,10 @@ module Homebrew
               interactive:                args.interactive?,
               keep_tmp:                   args.keep_tmp?,
               debug_symbols:              args.debug_symbols?,
-              force:                      args.force?,
+              force:,
               debug:                      args.debug?,
               quiet:                      args.quiet?,
-              verbose:                    args.verbose?,
+              verbose:,
             )
           # Ensure the early download queue is shut down on interrupts.
           rescue Exception # rubocop:disable Lint/RescueException
@@ -234,10 +235,10 @@ module Homebrew
               interactive:                args.interactive?,
               keep_tmp:                   args.keep_tmp?,
               debug_symbols:              args.debug_symbols?,
-              force:                      args.force?,
+              force:,
               debug:                      args.debug?,
               quiet:                      args.quiet?,
-              verbose:                    args.verbose?,
+              verbose:,
             )
           end
 
@@ -250,10 +251,10 @@ module Homebrew
             interactive:                args.interactive?,
             keep_tmp:                   args.keep_tmp?,
             debug_symbols:              args.debug_symbols?,
-            force:                      args.force?,
+            force:,
             debug:                      args.debug?,
             quiet:                      args.quiet?,
-            verbose:                    args.verbose?,
+            verbose:,
           )
 
           shared_download_queue ||= Homebrew::DownloadQueue.new(pour: true)
@@ -271,8 +272,9 @@ module Homebrew
                 Cask::Installer.new(
                   cask,
                   binaries:       args.binaries?,
-                  verbose:        args.verbose?,
-                  force:          args.force?,
+                  verbose:,
+                  force:,
+                  adopt:          args.adopt?,
                   skip_cask_deps: args.skip_cask_deps?,
                   require_sha:    args.cask_require_sha?,
                   reinstall:      true,
@@ -319,10 +321,10 @@ module Homebrew
             interactive:                   args.interactive?,
             keep_tmp:                      args.keep_tmp?,
             debug_symbols:                 args.debug_symbols?,
-            force:                         args.force?,
+            force:,
             debug:                         args.debug?,
             quiet:                         args.quiet?,
-            verbose:                       args.verbose?,
+            verbose:,
             cleanup:                       false,
             prefetched_formula_installers: dependent_formulae_installers
           )
@@ -334,8 +336,9 @@ module Homebrew
             reinstalled_casks = Cask::Reinstall.reinstall_casks(
               *casks,
               binaries:        args.binaries?,
-              verbose:         args.verbose?,
-              force:           args.force?,
+              verbose:,
+              force:,
+              adopt:           args.adopt?,
               require_sha:     args.cask_require_sha?,
               skip_cask_deps:  args.skip_cask_deps?,
               zap:             args.zap?,

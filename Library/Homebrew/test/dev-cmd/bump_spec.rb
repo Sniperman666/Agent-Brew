@@ -37,7 +37,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
       end
     RUBY
 
-    Formulary.factory(path)
+    Formulary.from_path(path)
   end
   let(:f_partially_disabled_os) do
     path = mktmpdir/"partially_disabled_os_formula.rb"
@@ -52,7 +52,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
       end
     RUBY
 
-    Formulary.factory(path)
+    Formulary.from_path(path)
   end
   let(:f_head_only) do
     formula("head_only_formula") do
@@ -63,7 +63,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
   end
 
   let(:c_basic) do
-    Cask::CaskLoader.load(+<<-RUBY)
+    Cask::CaskLoader.from_content(+<<-RUBY)
       cask "basic_cask" do
         version "1.2.3"
 
@@ -73,7 +73,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
     RUBY
   end
   let(:c_disabled) do
-    Cask::CaskLoader.load(+<<-RUBY)
+    Cask::CaskLoader.from_content(+<<-RUBY)
       cask "disabled_cask" do
         version "1.2.3"
 
@@ -85,7 +85,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
     RUBY
   end
   let(:c_partially_disabled_arch) do
-    Cask::CaskLoader.load(<<~RUBY)
+    Cask::CaskLoader.from_content(<<~RUBY)
       cask "partially_disabled_arch_cask" do
         version "1.2.3"
 
@@ -99,7 +99,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
     RUBY
   end
   let(:c_partially_disabled_os) do
-    Cask::CaskLoader.load(<<~RUBY)
+    Cask::CaskLoader.from_content(<<~RUBY)
       cask "partially_disabled_os_cask" do
         version "1.2.3"
 
@@ -113,7 +113,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
     RUBY
   end
   let(:c_latest) do
-    Cask::CaskLoader.load(+<<-RUBY)
+    Cask::CaskLoader.from_content(+<<-RUBY)
       cask "latest_cask" do
         version :latest
         sha256 :no_check
@@ -205,6 +205,19 @@ RSpec.describe Homebrew::DevCmd::Bump do
       expect { expect(bump.skip_ineligible_package!(c_latest)).to be(true) }
         .to output(/Cask uses `version :latest` so `brew bump` cannot check it\./).to_stdout
         .and not_to_output.to_stderr
+    end
+
+    it "skips casks with no version for the current platform" do
+      cask = Homebrew::SimulateSystem.with(os: :linux) do
+        Cask::Cask.new("macos-only") do
+          on_macos do
+            version "1.2.3"
+          end
+        end
+      end
+
+      expect { bump.skip_ineligible_package!(cask) }
+        .to output(/Cask has no version for the current platform so `brew bump` cannot check it\./).to_stdout
     end
 
     it "prints a message for autobumped packages" do
@@ -476,7 +489,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
     end
 
     let(:c_arm_only) do
-      Cask::CaskLoader.load(+<<-RUBY)
+      Cask::CaskLoader.from_content(+<<-RUBY)
         cask "arm_only_cask" do
           arch arm: "arm64", intel: "x64"
 
@@ -493,7 +506,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
       RUBY
     end
     let(:c_intel_only) do
-      Cask::CaskLoader.load(+<<-RUBY)
+      Cask::CaskLoader.from_content(+<<-RUBY)
         cask "intel_only_cask" do
           arch arm: "arm64", intel: "x64"
 
@@ -510,7 +523,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
       RUBY
     end
     let(:c_multi_arch) do
-      Cask::CaskLoader.load(+<<-RUBY)
+      Cask::CaskLoader.from_content(+<<-RUBY)
         cask "multi_arch_cask" do
           arch arm: "arm64", intel: "x64"
 
@@ -552,7 +565,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
           name "Foo"
         end
       RUBY
-      Homebrew::SimulateSystem.with(os: newest_macos, arch: :arm) { Cask::CaskLoader.load(path) }
+      Homebrew::SimulateSystem.with(os: newest_macos, arch: :arm) { Cask::CaskLoader.from_path(path) }
     end
 
     let(:c_macos_versions) do
@@ -571,7 +584,31 @@ RSpec.describe Homebrew::DevCmd::Bump do
           app "Foo.app"
         end
       RUBY
-      Homebrew::SimulateSystem.with(os: newest_macos, arch: :arm) { Cask::CaskLoader.load(path) }
+      Homebrew::SimulateSystem.with(os: newest_macos, arch: :arm) { Cask::CaskLoader.from_path(path) }
+    end
+
+    it "bumps the available version when the other architecture has no version" do
+      version_args = [:arm, :intel].map do |arch|
+        cask = Homebrew::SimulateSystem.with(arch:) do
+          Cask::CaskLoader.from_content(<<~RUBY)
+            cask "single_arch_cask" do
+              on_#{arch} do
+                version "1.2.3"
+              end
+            end
+          RUBY
+        end
+        allow(bump).to receive(:livecheck_result).and_return([Version.new("1.2.4"), nil])
+
+        version_info = bump.retrieve_versions_by_arch(formula_or_cask: cask, repositories: [])
+        bump.version_args_for_bump(
+          current_version:   version_info.current_version,
+          new_version:       version_info.new_version,
+          multiple_versions: version_info.multiple_versions,
+          name:              "single_arch_cask",
+        )
+      end
+      expect(version_args).to eq([["--version=1.2.4"], ["--version=1.2.4"]])
     end
 
     it "resolves existing per-OS versions for each supported platform" do
@@ -591,6 +628,14 @@ RSpec.describe Homebrew::DevCmd::Bump do
                                                intel:       Version.new("2.0"),
                                                linux_intel: Version.new("1.6"),
                                              ))
+    end
+
+    it "reuses the loaded cask source when checking platform versions" do
+      cask = c_per_os
+      allow(bump).to receive(:livecheck_result).and_return([Version.new("2.0"), nil])
+      expect(Cask::CaskLoader).not_to receive(:from_path)
+
+      bump.retrieve_versions_by_arch(formula_or_cask: cask, repositories: [])
     end
 
     it "does not emit a Linux bump when Linux livecheck returns no version" do
@@ -646,7 +691,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
 
     it "simulates only arm and consolidates to a general version when `depends_on arch:` restricts to arm-only" do
       allow(c_arm_only).to receive(:sourcefile_path).and_return(Pathname("arm_only_cask.rb"))
-      allow(Cask::CaskLoader).to receive(:load).and_return(c_arm_only)
+      allow(Cask::CaskLoader).to receive(:from_path).and_return(c_arm_only)
       expect(bump).to receive(:livecheck_result).once.and_return([Version.new("1.2.4"), nil])
 
       version_info = bump.retrieve_versions_by_arch(
@@ -657,7 +702,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
 
     it "simulates only intel and consolidates to a general version when `depends_on arch:` restricts to intel-only" do
       allow(c_intel_only).to receive(:sourcefile_path).and_return(Pathname("intel_only_cask.rb"))
-      allow(Cask::CaskLoader).to receive(:load).and_return(c_intel_only)
+      allow(Cask::CaskLoader).to receive(:from_path).and_return(c_intel_only)
       expect(bump).to receive(:livecheck_result).once.and_return([Version.new("1.2.4"), nil])
 
       version_info = bump.retrieve_versions_by_arch(
@@ -699,7 +744,7 @@ RSpec.describe Homebrew::DevCmd::Bump do
 
     it "records cooldown-skipped versions per architecture" do
       allow(c_multi_arch).to receive(:sourcefile_path).and_return(Pathname("multi_arch_cask.rb"))
-      allow(Cask::CaskLoader).to receive(:load).and_return(c_multi_arch)
+      allow(Cask::CaskLoader).to receive(:from_path).and_return(c_multi_arch)
       expect(bump).to receive(:livecheck_result).twice.and_return(
         [Version.new("1.2.3"), Version.new("1.2.4")],
         [Version.new("1.2.3"), Version.new("1.2.5")],
@@ -710,6 +755,27 @@ RSpec.describe Homebrew::DevCmd::Bump do
       )
       expect(version_info.cooldown_skipped_versions).to eq({ arm:   Version.new("1.2.5"),
                                                              intel: Version.new("1.2.4") })
+    end
+
+    it "collects resource versions when the new version is higher" do
+      allow(bump).to receive(:livecheck_result).and_return([Version.new("1.2.4"), nil])
+      expect(bump).to receive(:collect_resource_versions).with(f_basic, "1.2.4").and_return([])
+
+      bump.retrieve_versions_by_arch(formula_or_cask: f_basic, repositories: [])
+    end
+
+    it "does not collect resource versions when the new version is equal" do
+      allow(bump).to receive(:livecheck_result).and_return([Version.new("1.2.3"), nil])
+      expect(bump).not_to receive(:collect_resource_versions)
+
+      bump.retrieve_versions_by_arch(formula_or_cask: f_basic, repositories: [])
+    end
+
+    it "does not collect resource versions when the new version is lower" do
+      allow(bump).to receive(:livecheck_result).and_return([Version.new("1.2.2"), nil])
+      expect(bump).not_to receive(:collect_resource_versions)
+
+      bump.retrieve_versions_by_arch(formula_or_cask: f_basic, repositories: [])
     end
   end
 
@@ -941,6 +1007,40 @@ RSpec.describe Homebrew::DevCmd::Bump do
         .and_return([content, "", instance_double(Process::Status, success?: true)])
 
       expect(bump.version_with_cooldown(version_info, Version.new("1.2.2"))).to eq(Version.new("1.2.3"))
+    end
+
+    it "uses crates.io index publish times" do
+      version_info = {
+        latest:  "1.2.5",
+        meta:    {
+          strategy: "Crate",
+          url:      { strategy: "https://index.crates.io/ex/am/example-crate" },
+        },
+        content: <<~JSON,
+          {"name":"example-crate","vers":"1.2.3","yanked":false,"pubtime":"2026-04-01T00:00:00Z"}
+          {"name":"example-crate","vers":"1.2.4","yanked":true,"pubtime":"2026-04-02T00:00:00Z"}
+          {"name":"example-crate","vers":"1.2.5","yanked":false,"pubtime":"2026-04-04T00:00:00Z"}
+        JSON
+      }
+      allow(DateTime).to receive(:now).and_return(DateTime.parse("2026-04-04T12:00:00Z"))
+
+      expect(bump.version_with_cooldown(version_info, Version.new("1.2.2"))).to eq(Version.new("1.2.3"))
+    end
+
+    it "keeps the current version when every newer release is in cooldown" do
+      version_info = {
+        latest:  "1.2.5",
+        meta:    {
+          strategy: "Crate",
+          url:      { strategy: "https://index.crates.io/ex/am/example-crate" },
+        },
+        content: <<~JSON,
+          {"name":"example-crate","vers":"1.2.5","yanked":false,"pubtime":"2026-04-04T00:00:00Z"}
+        JSON
+      }
+      allow(DateTime).to receive(:now).and_return(DateTime.parse("2026-04-04T12:00:00Z"))
+
+      expect(bump.version_with_cooldown(version_info, Version.new("1.2.2"))).to eq(Version.new("1.2.2"))
     end
 
     it "uses semver precedence for npm prerelease versions" do

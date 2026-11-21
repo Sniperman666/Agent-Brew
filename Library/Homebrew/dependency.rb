@@ -3,6 +3,7 @@
 
 require "dependable"
 require "utils"
+require "utils/path"
 
 # A dependency on another Homebrew formula.
 #
@@ -10,6 +11,8 @@ require "utils"
 class Dependency
   include Dependable
 
+  # The name used in the formula's dependency declaration.
+  # @api public
   sig { returns(String) }
   attr_reader :name
 
@@ -45,18 +48,78 @@ class Dependency
     [name, tags].hash
   end
 
+  # The stable install path for the declared dependency name.
+  # @api public
+  sig { returns(Pathname) }
+  def opt_prefix = Utils::Path.formula_opt_prefix(name)
+
+  # The `bin` directory under {#opt_prefix}.
+  # @api public
+  sig { returns(Pathname) }
+  def opt_bin = Utils::Path.formula_opt_bin(name)
+
+  # The `lib` directory under {#opt_prefix}.
+  # @api public
+  sig { returns(Pathname) }
+  def opt_lib = Utils::Path.formula_opt_lib(name)
+
+  # The `include` directory under {#opt_prefix}.
+  # @api public
+  sig { returns(Pathname) }
+  def opt_include = Utils::Path.formula_opt_include(name)
+
+  # The `libexec` directory under {#opt_prefix}.
+  # @api public
+  sig { returns(Pathname) }
+  def opt_libexec = Utils::Path.formula_opt_libexec(name)
+
   sig { returns(Formula) }
   def to_installed_formula
+    raise FormulaUnavailableError, name unless formula_name?
+
     formula = Formulary.resolve(name)
     formula.build = BuildOptions.new(options, formula.options)
     formula
   end
 
+  # Loads the formula with the options declared on this dependency.
+  # @api public
   sig { returns(Formula) }
   def to_formula
+    raise FormulaUnavailableError, name unless formula_name?
+
     formula = Formulary.factory(name, warn: false)
     formula.build = BuildOptions.new(options, formula.options)
     formula
+  end
+
+  sig { returns(T::Array[Formulary::FormulaLoader]) }
+  def formula_loaders
+    [Formulary.loader_for(name, warn: false)]
+  rescue TapFormulaAmbiguityError => e
+    e.loaders
+  end
+
+  sig { returns(T::Boolean) }
+  def untrusted?
+    return false if Homebrew::EnvConfig.no_require_tap_trust?
+
+    formula_loaders.any? do |loader|
+      tap = loader.tap
+      next false unless tap
+
+      !Homebrew::Trust.trusted?(:formula, "#{tap}/#{loader.name}")
+    end
+  end
+
+  # Whether {#name} is a formula name rather than a path, URL or bottle that `Formulary` would load.
+  # Names from install receipts and bottle manifests can be written by sandboxed package code.
+  sig { returns(T::Boolean) }
+  def formula_name?
+    formula_name = tap ? Utils.name_from_full_name(name) : name
+    formula_name.match?(/\A#{HOMEBREW_TAP_FORMULA_NAME_REGEX}\z/o) &&
+      Utils::INVALID_PATH_COMPONENTS.exclude?(formula_name) &&
+      File.extname(formula_name) != ".rb" && !formula_name.match?(HOMEBREW_BOTTLES_EXTNAME_REGEX)
   end
 
   sig {
@@ -316,9 +379,9 @@ class Dependency
 
     sig { params(deps: T::Array[Dependency]).returns(T::Array[T.any(String, Symbol)]) }
     def merge_tags(deps)
-      other_tags = T.let(deps.flat_map(&:option_tags).uniq, T::Array[T.any(String, Symbol)])
-      other_tags << :test if deps.flat_map(&:tags).include?(:test)
-      merge_necessity(deps) + merge_temporality(deps) + other_tags
+      tags = merge_necessity(deps) + merge_temporality(deps) + deps.flat_map(&:option_tags).uniq
+      tags << :test if deps.flat_map(&:tags).include?(:test)
+      tags
     end
 
     sig { params(deps: T::Array[Dependency]).returns(T::Array[Symbol]) }

@@ -36,11 +36,12 @@ module Homebrew
       end
 
       # Describe a formula's version change for an upgrade summary.
-      sig { params(formula: Formula).returns(VersionChange) }
-      def formula_version_change(formula)
+      sig { params(formula: Formula, size: T.nilable(String)).returns(VersionChange) }
+      def formula_version_change(formula, size: nil)
         current_version = installed_version(formula)
         old_version = current_version.to_s if current_version && current_version != formula.pkg_version
-        VersionChange.new(name: formula.full_specified_name, old_version:, new_version: formula.pkg_version.to_s)
+        VersionChange.new(name: formula.full_specified_name, old_version:, new_version: formula.pkg_version.to_s,
+                          size:)
       end
 
       sig {
@@ -210,10 +211,7 @@ module Homebrew
         else
           Install.fetch_formulae(formula_installers)
         end
-        dependency_summary = T.let(
-          dry_run ? { install: [], upgrade: [] } : nil,
-          T.nilable(Install::DependencySummary),
-        )
+        dependency_summary = { install: [], upgrade: [] } if dry_run
 
         upgraded_formula_installers = valid_formula_installers.select do |fi|
           upgraded = upgrade_formula(fi, dry_run:, verbose:, skip_formula_names:, dependency_summary:)

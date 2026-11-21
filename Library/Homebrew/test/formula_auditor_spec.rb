@@ -30,7 +30,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       f.write text
     end
 
-    formula = Formulary.factory(path)
+    formula = Formulary.from_path(path)
 
     if options.key? :tap_audit_exceptions
       tap = Tap.fetch("test/tap")
@@ -86,6 +86,17 @@ RSpec.describe Homebrew::FormulaAuditor do
   end
 
   describe "#problems" do
+    it "reuses formula source when creating multiple auditors" do
+      auditor = formula_auditor "foo", <<~RUBY
+        class Foo < Formula
+          url "https://brew.sh/foo-1.0.tgz"
+        end
+      RUBY
+      expect(auditor.formula.path).not_to receive(:open)
+
+      2.times { described_class.new(auditor.formula) }
+    end
+
     it "is empty by default" do
       fa = formula_auditor "foo", <<~RUBY
         class Foo < Formula
@@ -136,6 +147,20 @@ RSpec.describe Homebrew::FormulaAuditor do
       RUBY
 
       expect(fa).to receive(:curl_check_http_content)
+      fa.audit_homepage
+    end
+
+    it "audits homepages with Homebrew curl when the head spec uses it" do
+      fa = formula_auditor "foo", <<~RUBY, online: true
+        class Foo < Formula
+          homepage "https://brew.sh"
+          url "https://brew.sh/foo-1.0.tar.gz"
+          head "https://brew.sh/foo.tar.gz", using: :homebrew_curl
+        end
+      RUBY
+
+      expect(fa).to receive(:curl_check_http_content)
+        .with("https://brew.sh", anything, hash_including(use_homebrew_curl: true))
       fa.audit_homepage
     end
   end
@@ -241,6 +266,12 @@ RSpec.describe Homebrew::FormulaAuditor do
     let(:license_any_mismatch) { 'any_of: ["0BSD", "MIT"]' }
     let(:license_any_nonstandard) { 'any_of: ["0BSD", "zzz", "MIT"]' }
     let(:license_any_deprecated) { 'any_of: ["0BSD", "GPL-1.0", "MIT"]' }
+
+    before do
+      allow(GitHub::API).to receive(:open_rest)
+        .with("https://api.github.com/repos/cask/cask/license")
+        .and_return("license" => { "spdx_id" => "GPL-3.0" })
+    end
 
     it "does not check if the formula is not a new formula" do
       fa = formula_auditor "foo", <<~RUBY, new_formula: false
@@ -440,7 +471,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and verifies that a standard license id is the same " \
-       "as what is indicated on its GitHub repo", :needs_network do
+       "as what is indicated on its GitHub repo" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -456,7 +487,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and verifies that a standard license id with AND is the same " \
-       "as what is indicated on its GitHub repo", :needs_network do
+       "as what is indicated on its GitHub repo" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -472,7 +503,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and verifies that a standard license id with WITH is the same " \
-       "as what is indicated on its GitHub repo", :needs_network do
+       "as what is indicated on its GitHub repo" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -487,7 +518,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       expect(fa.problems).to be_empty
     end
 
-    it "verifies that a license exception has standard spdx ids", :needs_network do
+    it "verifies that a license exception has standard spdx ids" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -506,7 +537,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       EOS
     end
 
-    it "verifies that a license exception has non-deprecated spdx ids", :needs_network do
+    it "verifies that a license exception has non-deprecated spdx ids" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -526,7 +557,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and verifies that a standard license id is in the same exempted license group " \
-       "as what is indicated on its GitHub repo", :needs_network do
+       "as what is indicated on its GitHub repo" do
       fa = formula_auditor "cask", <<~RUBY, spdx_license_data:, online: true, new_formula: true
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -540,7 +571,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and verifies that a standard license array is in the same exempted license group " \
-       "as what is indicated on its GitHub repo", :needs_network do
+       "as what is indicated on its GitHub repo" do
       fa = formula_auditor "cask", <<~RUBY, spdx_license_data:, online: true, new_formula: true
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -554,7 +585,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and detects that a formula-specified license is not " \
-       "the same as what is indicated on its GitHub repository", :needs_network do
+       "the same as what is indicated on its GitHub repository" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -571,7 +602,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "allows a formula-specified license that differs from its GitHub " \
-       "repository for formulae on the mismatched license allowlist", :needs_network do
+       "repository for formulae on the mismatched license allowlist" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -588,7 +619,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and detects that an array of license does not contain " \
-       "what is indicated on its GitHub repository", :needs_network do
+       "what is indicated on its GitHub repository" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -605,7 +636,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     end
 
     it "checks online and verifies that an array of license contains " \
-       "what is indicated on its GitHub repository", :needs_network do
+       "what is indicated on its GitHub repository" do
       formula_text = <<~RUBY
         class Cask < Formula
           url "https://github.com/cask/cask/archive/v0.8.4.tar.gz"
@@ -891,7 +922,6 @@ RSpec.describe Homebrew::FormulaAuditor do
   describe "#audit_specs" do
     let(:livecheck_throttle) { "livecheck do\n    throttle 10\n  end" }
     let(:livecheck_throttle_days) { "livecheck do\n    throttle days: 1\n  end" }
-    let(:livecheck_throttle_rate_days) { "livecheck do\n    throttle 10, days: 1\n  end" }
     let(:versioned_head_spec_list) { { versioned_head_spec_allowlist: ["foo"] } }
 
     it "doesn't allow to miss a checksum" do
@@ -1325,36 +1355,6 @@ RSpec.describe Homebrew::FormulaAuditor do
       expect(fa.problems.first[:message]).to match "Should only be updated every 10 releases on multiples of 10"
     end
 
-    it "allows patch versions that aren't multiples of the throttle rate when throttle interval has elapsed" do
-      fa = formula_auditor "foo", <<~RUBY, core_tap: true
-        class Foo < Formula
-          url "https://brew.sh/foo-1.0.1.tgz"
-          sha256 "31cccfc6630528db1c8e3a06f6decf2a370060b982841cfab2b8677400a5092e"
-          #{livecheck_throttle_rate_days}
-        end
-      RUBY
-
-      allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(true)
-
-      fa.audit_specs
-      expect(fa.problems).to be_empty
-    end
-
-    it "allows patch versions that aren't multiples when throttle interval has not elapsed" do
-      fa = formula_auditor "foo", <<~RUBY, core_tap: true
-        class Foo < Formula
-          url "https://brew.sh/foo-1.0.1.tgz"
-          sha256 "31cccfc6630528db1c8e3a06f6decf2a370060b982841cfab2b8677400a5092e"
-          #{livecheck_throttle_rate_days}
-        end
-      RUBY
-
-      allow(Homebrew::Livecheck).to receive(:throttle_interval_elapsed?).and_return(false)
-
-      fa.audit_specs
-      expect(fa.problems).to be_empty
-    end
-
     it "allows throttle with only days when throttle interval has elapsed" do
       fa = formula_auditor "foo", <<~RUBY, core_tap: true
         class Foo < Formula
@@ -1426,6 +1426,28 @@ RSpec.describe Homebrew::FormulaAuditor do
   end
 
   describe "#audit_deps" do
+    it "only asks dependents of a dependency that is also deprecated to be disabled" do
+      fa = formula_auditor "foo", <<~RUBY, core_tap: true
+        class Foo < Formula
+          url "https://brew.sh/foo-1.0.tgz"
+          homepage "https://brew.sh"
+
+          depends_on "bar"
+        end
+      RUBY
+      f_bar = formula("bar") do
+        T.bind(self, T.class_of(Formula))
+        url "https://brew.sh/bar-1.0.tgz"
+        deprecate! date: "2020-01-01", because: :unmaintained
+        disable! date: "2021-01-01", because: :unmaintained
+      end
+      allow(fa.formula.deps.first).to receive(:to_formula).and_return(f_bar)
+      fa.audit_deps
+
+      expect(fa.problems.map { |problem| problem[:message] }.grep(/but has un-/))
+        .to contain_exactly(a_string_starting_with("Dependency 'bar' is disabled"))
+    end
+
     describe "a dependency on a macOS-provided keg-only formula" do
       describe "which is allowlisted" do
         subject(:f_a) { fa }
@@ -1695,7 +1717,7 @@ RSpec.describe Homebrew::FormulaAuditor do
 
   describe "#audit_stable_version" do
     subject do
-      fa = described_class.new(Formulary.factory(formula_path), git: true)
+      fa = described_class.new(Formulary.from_path(formula_path), git: true)
       fa.audit_stable_version
       fa.problems.first&.fetch(:message)
     end
@@ -1761,7 +1783,7 @@ RSpec.describe Homebrew::FormulaAuditor do
 
   describe "#audit_revision dependency relationships" do
     subject do
-      fa = described_class.new(Formulary.factory(formula_path), git: true)
+      fa = described_class.new(Formulary.from_path(formula_path), git: true)
       fa.audit_revision
       fa.problems.first&.fetch(:message)
     end
@@ -1889,7 +1911,7 @@ RSpec.describe Homebrew::FormulaAuditor do
     path.write(test_formula_source(name:, compatibility_version:, revision:, depends_on:))
 
     Formulary.clear_cache
-    formula = Formulary.factory(path)
+    formula = Formulary.from_path(path)
     allow(formula).to receive_messages(tap:, full_name: "#{tap.name}/#{name}")
 
     formula
@@ -2037,7 +2059,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       allow(tap).to receive_messages(formula_dir: tap_path/"Formula")
       allow(target_formula).to receive_messages(full_name: "test/tap/foo", recursive_dependencies: [])
       allow(Formulary).to receive(:factory).and_call_original
-      allow(Formulary).to receive(:factory).with(foo_path).and_return(target_formula)
+      allow(Formulary).to receive(:from_tap_path).with(foo_path).and_return(target_formula)
     end
 
     it "ignores formulae without a previous commit" do
@@ -2134,7 +2156,7 @@ RSpec.describe Homebrew::FormulaAuditor do
       before do
         allow(dependent_formula).to receive_messages(full_name:              "test/tap/bar",
                                                      recursive_dependencies: [dependency_stub("foo")])
-        allow(Formulary).to receive(:factory).with(bar_path).and_return(dependent_formula)
+        allow(Formulary).to receive(:from_tap_path).with(bar_path).and_return(dependent_formula)
         stub_changed_paths(auditor, all_paths: [foo_path, bar_path])
       end
 
@@ -2287,8 +2309,8 @@ RSpec.describe Homebrew::FormulaAuditor do
       allow(tap).to receive_messages(formula_dir: tap_path/"Formula")
       allow(target_formula).to receive_messages(full_name: "test/tap/bar", recursive_dependencies: dependency_list)
       allow(Formulary).to receive(:factory).and_call_original
-      allow(Formulary).to receive(:factory).with(bar_path).and_return(target_formula)
-      allow(Formulary).to receive(:factory).with(foo_path).and_return(dependency_formula)
+      allow(Formulary).to receive(:from_tap_path).with(bar_path).and_return(target_formula)
+      allow(Formulary).to receive(:from_tap_path).with(foo_path).and_return(dependency_formula)
     end
 
     it "ignores revision changes when not incremented by one" do
@@ -2477,7 +2499,7 @@ RSpec.describe Homebrew::FormulaAuditor do
   describe "#audit_conflicts" do
     before do
       # We don't really test the formula text retrieval here
-      allow(File).to receive(:open).and_return("")
+      allow(Formulary).to receive(:formula_contents).and_return("")
     end
 
     specify "it warns when conflicting with non-existing formula", :no_api do
@@ -2574,6 +2596,28 @@ RSpec.describe Homebrew::FormulaAuditor do
       mkdir_p fa.formula.prefix
       fa.audit_deprecate_disable
       expect(fa.problems).to be_empty
+    end
+
+    test_each([
+      ["deprecation", :foobar, :repo_archived, "2021-01-01"],
+      ["disable", :repo_archived, :foobar, "2021-01-01"],
+      ["scheduled disable", :repo_archived, :foobar, (Date.today + 1).to_s],
+    ]) do |stanza, deprecate_reason, disable_reason, disable_date|
+      specify "it checks the #{stanza} reason when both stanzas are present" do
+        fa = formula_auditor "foo", <<~RUBY
+          class Foo < Formula
+            url "https://brew.sh/foo-1.0.tgz"
+
+          deprecate! date: "2020-01-01", because: :#{deprecate_reason}
+          disable! date: "#{disable_date}", because: :#{disable_reason}
+          end
+        RUBY
+
+        mkdir_p fa.formula.prefix
+        fa.audit_deprecate_disable
+        expect(fa.problems.map { |problem| problem[:message] })
+          .to include("foobar is not a valid deprecate! or disable! reason")
+      end
     end
   end
 

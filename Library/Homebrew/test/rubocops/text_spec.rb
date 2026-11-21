@@ -138,51 +138,6 @@ RSpec.describe RuboCop::Cop::FormulaAudit::Text do
       RUBY
     end
 
-    it 'reports an offense if `require "language/go"` is present' do
-      expect_offense(<<~RUBY)
-        require "language/go"
-        ^^^^^^^^^^^^^^^^^^^^^ FormulaAudit/Text: `require "language/go"` is no longer necessary or correct
-
-        class Foo < Formula
-          url "https://brew.sh/foo-1.0.tgz"
-          homepage "https://brew.sh"
-
-          def install
-            system "go", "get", "bar"
-            ^^^^^^^^^^^^^^^^^^^^^^^^^ FormulaAudit/Text: Do not use `go get`. Please ask upstream to implement Go vendoring
-          end
-        end
-      RUBY
-    end
-
-    it "reports an offense if `Formula.factory(name)` is present" do
-      expect_offense(<<~RUBY)
-        class Foo < Formula
-          url "https://brew.sh/foo-1.0.tgz"
-          homepage "https://brew.sh"
-
-          def install
-            Formula.factory(name)
-            ^^^^^^^^^^^^^^^^^^^^^ FormulaAudit/Text: `Formula.factory(name)` is deprecated in favour of `Formula[name]`
-          end
-        end
-      RUBY
-    end
-
-    it "reports an offense if `dep ensure` is used without `-vendor-only`" do
-      expect_offense(<<~RUBY)
-        class Foo < Formula
-          url "https://brew.sh/foo-1.0.tgz"
-          homepage "https://brew.sh"
-
-          def install
-            system "dep", "ensure"
-            ^^^^^^^^^^^^^^^^^^^^^^ FormulaAudit/Text: Use `"dep", "ensure", "-vendor-only"`
-          end
-        end
-      RUBY
-    end
-
     it "reports an offense if `cargo build` is executed" do
       expect_offense(<<~RUBY)
         class Foo < Formula
@@ -261,6 +216,42 @@ RSpec.describe RuboCop::Cop::FormulaAudit::Text do
             ohai prefix + "bin/foo"
                  ^^^^^^^^^^^^^^^^^^ FormulaAudit/Text: Use `bin` instead of `prefix + "bin"`
           end
+        end
+      RUBY
+    end
+
+    it "reports each formula `env` call in homebrew/core" do
+      expect_offense(<<~RUBY, "/homebrew-core/")
+        class Foo < Formula
+          env :std
+          ^^^^^^^^ FormulaAudit/Text: Do not use `env` in homebrew/core formulae.
+
+          on_macos do
+            env :userpaths, :other
+            ^^^^^^^^^^^^^^^^^^^^^^ FormulaAudit/Text: Do not use `env` in homebrew/core formulae.
+          end
+        end
+      RUBY
+    end
+
+    it "allows other objects' `env` calls in homebrew/core" do
+      expect_no_offenses(<<~RUBY, "/homebrew-core/")
+        class Foo < Formula
+          class CustomRequirement < Requirement
+            env { ENV.prepend_path "PATH", "/opt/foo/bin" }
+          end
+
+          def install
+            toolchain.env :std
+          end
+        end
+      RUBY
+    end
+
+    it "allows `env :std` in third-party taps" do
+      expect_no_offenses(<<~RUBY, "/Taps/example/homebrew-tools/Formula/foo.rb")
+        class Foo < Formula
+          env :std
         end
       RUBY
     end

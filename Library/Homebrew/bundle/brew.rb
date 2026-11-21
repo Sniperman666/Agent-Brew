@@ -49,14 +49,18 @@ module Homebrew
         }
         attr_writer :formulae_by_name
 
-        sig { override.params(name: String, no_upgrade: T::Boolean, verbose: T::Boolean, options: T.untyped).returns(T::Boolean) }
+        sig {
+          override
+            .params(name: String, no_upgrade: T::Boolean, verbose: T::Boolean, options: Homebrew::Bundle::EntryOption)
+            .returns(T::Boolean)
+        }
         def preinstall!(name, no_upgrade: false, verbose: false, **options)
           new(name, options).preinstall!(no_upgrade:, verbose:)
         end
 
         sig {
           override.params(name: String, preinstall: T::Boolean, no_upgrade: T::Boolean, verbose: T::Boolean,
-                          force: T::Boolean, options: T.untyped).returns(T::Boolean)
+                          force: T::Boolean, options: Homebrew::Bundle::EntryOption).returns(T::Boolean)
         }
         def install!(name, preinstall: true, no_upgrade: false, verbose: false, force: false, **options)
           new(name, options).install!(preinstall:, no_upgrade:, verbose:, force:)
@@ -69,8 +73,8 @@ module Homebrew
         }
         # rubocop:enable Sorbet/AllowIncompatibleOverride
         def install_verb(name, options = {})
-          _ = options
-
+          return "Reinstalling" if formula_tap_changed?(name)
+          return "Pinning" if options[:pin] == true && formula_installed?(name) && !formula_pinned?(name)
           return "Installing" unless formula_upgradable?(name)
 
           "Upgrading"
@@ -78,6 +82,7 @@ module Homebrew
 
         sig { params(formula: String, no_upgrade: T::Boolean).returns(T::Boolean) }
         def formula_installed_and_up_to_date?(formula, no_upgrade: false)
+          return false if formula_tap_changed?(formula)
           return false unless formula_installed?(formula)
           return true if no_upgrade_with_args?(no_upgrade, formula)
 
@@ -150,6 +155,19 @@ module Homebrew
         end
 
         sig { params(formula: String).returns(T::Boolean) }
+        def formula_tap_changed?(formula)
+          return false unless Utils.full_name?(formula)
+
+          require "formulary"
+          return false unless (name_tap_type = Formulary.tap_formula_name_type(formula, warn: false))
+
+          name, tap, = name_tap_type
+          return false unless (keg = Keg.from_rack(HOMEBREW_CELLAR/name))
+
+          keg.tab.tap != tap
+        end
+
+        sig { params(formula: String).returns(T::Boolean) }
         def formula_upgradable?(formula)
           return false unless formula_installed?(formula)
 
@@ -189,6 +207,11 @@ module Homebrew
           @pinned_formulae ||= formulae.filter_map { |f| f[:name] if f[:pinned?] }
         end
 
+        sig { params(formula: String).returns(T::Boolean) }
+        def formula_pinned?(formula)
+          formula_in_array?(formula, pinned_formulae)
+        end
+
         sig { params(name: String).returns(T.nilable(T::Hash[Symbol, T.untyped])) }
         def find_formula(name)
           formula = T.cast(formulae_by_full_name(name), T.nilable(T::Hash[Symbol, T.untyped]))
@@ -202,6 +225,14 @@ module Homebrew
           formulae_by_full_name
           # formulae_by_full_name sets @formulae as a side effect of calling sort!
           T.cast(@formulae, T::Array[T::Hash[Symbol, T.untyped]])
+        end
+
+        # Returns formula names and all declared dependencies, including optional dependencies.
+        sig { params(formulae: T::Array[Formula]).returns(T::Array[String]) }
+        def formula_names_with_dependencies(formulae)
+          formulae.flat_map do |formula|
+            formula.recursive_dependencies { nil }.map(&:name).prepend(formula.full_name)
+          end.uniq
         end
 
         # Returns the full `@formulae_by_full_name` map when called without a name,
@@ -259,6 +290,7 @@ module Homebrew
             brewline += ", args: [#{args}]" unless f[:args].empty?
             brewline += ", restart_service: :changed" if !no_restart && Services.started?(f[:full_name])
             brewline += ", link: #{f[:link?]}" unless f[:link?].nil?
+            brewline += ", pin: true" if f[:pinned?]
             brewline += ", trusted: true" if trusted_formulae.include?(f[:full_name])
             brewline
           end.join("\n")
@@ -352,6 +384,9 @@ module Homebrew
           end
 
           runtime_dependencies ||= formula.runtime_dependencies.map(&:name)
+          runtime_dependencies = runtime_dependencies.select do |name|
+            name.is_a?(String) && Dependency.new(name).formula_name?
+          end
 
           bottled = if (stable = formula.stable) && stable.bottle_defined?
             bottle_hash = formula.bottle_hash.deep_symbolize_keys
@@ -418,15 +453,23 @@ module Homebrew
                            .filter_map { |name| @formulae_by_full_name[name] || @formulae_by_name[name] }
                            .uniq { |f| f[:full_name] }
                            .map { |f| f[:full_name] }
-            opoo <<~EOS
+            warning = <<~EOS
               Formulae dependency graph sorting found a circular dependency:
                 #{cyclic.join(", ")}
               This is usually caused by stale dependency data in installed keg tabs.
               If it persists, run the following commands and try again:
                 brew update
                 brew uninstall --ignore-dependencies --force #{cyclic.join(" ")}
-                brew install #{cyclic.join(" ")}
             EOS
+            [true, false].each do |on_request|
+              names = cyclic.select do |name|
+                @formulae_by_full_name.fetch(name)[:installed_on_request?] == on_request
+              end
+              next if names.empty?
+
+              warning += "  brew install#{" --as-dependency" unless on_request} #{names.join(" ")}\n"
+            end
+            opoo warning
           end
 
           @formulae = sorted.filter_map { |name| @formulae_by_full_name[name] || @formulae_by_name[name] }
@@ -436,10 +479,13 @@ module Homebrew
 
       sig { params(name: String, options: T::Hash[Symbol, T.untyped]).void }
       def initialize(name = "", options = {})
+        @conflicts_with = T.let(nil, T.nilable(T::Array[String]))
+
         super()
         @full_name = name
         @name = T.let(Utils.name_from_full_name(name), String)
-        @args = T.let(options.fetch(:args, []).map { |arg| "--#{arg}" }, T::Array[String])
+        args = options.fetch(:args, []).map { |arg| "--#{arg}" }
+        @args = T.let(args, T::Array[String])
         @conflicts_with_arg = T.let(options.fetch(:conflicts_with, []), T::Array[String])
         @restart_service = T.let(options[:restart_service], T.nilable(T.any(Symbol, T::Boolean)))
         @start_service = T.let(options.fetch(:start_service, @restart_service), T.nilable(T.any(Symbol, T::Boolean)))
@@ -447,6 +493,8 @@ module Homebrew
         @postinstall = T.let(options.fetch(:postinstall, nil), T.nilable(String))
         @version_file = T.let(options.fetch(:version_file, nil), T.nilable(String))
         @trusted = T.let(options.fetch(:trusted, false), T::Boolean)
+        pin = options[:pin] == true
+        @pin = T.let(pin, T::Boolean)
         @changed = T.let(nil, T.nilable(T::Boolean))
       end
 
@@ -495,7 +543,12 @@ module Homebrew
 
       sig { params(no_upgrade: T::Boolean, verbose: T::Boolean).returns(T::Boolean) }
       def preinstall!(no_upgrade: false, verbose: false)
-        if installed? && (self.class.no_upgrade_with_args?(no_upgrade, @name) || !upgradable?)
+        return true if self.class.formula_tap_changed?(@full_name)
+
+        if installed? && (self.class.no_upgrade_with_args?(no_upgrade, @name) || @pin ||
+                          !self.class.formula_upgradable?(@full_name))
+          return true if pin_needed?
+
           puts "Skipping install of #{@name} formula. It is already installed." if verbose
           @changed = nil
           return false
@@ -506,7 +559,14 @@ module Homebrew
 
       sig { params(preinstall: T::Boolean, no_upgrade: T::Boolean, verbose: T::Boolean, force: T::Boolean).returns(T::Boolean) }
       def install!(preinstall: true, no_upgrade: false, verbose: false, force: false)
-        install_result = if preinstall
+        if preinstall && installed? && self.class.formula_tap_changed?(@full_name) &&
+           self.class.formula_pinned?(@full_name)
+          self.class.onoe "#{@name} is pinned. Run `brew unpin --formula #{@name}` before changing taps."
+          return false
+        end
+
+        # An installed pinned entry only needs its pin unless its requested tap changed.
+        install_result = if preinstall && (!@pin || !installed? || self.class.formula_tap_changed?(@full_name))
           install_change_state!(no_upgrade:, verbose:, force:)
         else
           true
@@ -519,6 +579,9 @@ module Homebrew
 
           link_result = link_change_state!(verbose:)
           result &&= link_result
+
+          pin_result = pin_change_state!(verbose:)
+          result &&= pin_result
 
           postinstall_result = postinstall_change_state!(verbose:)
           result &&= postinstall_result
@@ -557,7 +620,17 @@ module Homebrew
 
         return false unless resolve_conflicts!(verbose:)
 
-        if installed?
+        if installed? && self.class.formula_tap_changed?(@full_name)
+          reinstall_args = @args.dup
+          reinstall_args << "--force" if force
+          @changed = Bundle.brew("reinstall", "--formula", @full_name, *reinstall_args, verbose:)
+          return false unless @changed
+
+          Tab.clear_cache
+          Formula.clear_cache
+          self.class.reset!
+          true
+        elsif installed?
           upgrade_formula!(verbose:, force:)
         else
           install_formula!(verbose:, force:)
@@ -615,7 +688,7 @@ module Homebrew
         link_args = []
         link_status = self.class.expected_link_status?(@link, keg_only: keg_only?)
         cmd = if link_status
-          link_args << "--force" if unlinked_and_keg_only?
+          link_args << "--force" if !linked? && keg_only?
           link_args << "--overwrite" if @link == :overwrite
           "link" unless linked?
         elsif linked?
@@ -639,6 +712,19 @@ module Homebrew
 
         puts "Running postinstall for #{@name}: #{@postinstall}" if verbose
         Kernel.system(@postinstall) || false
+      end
+
+      sig { returns(T::Boolean) }
+      def pin_needed?
+        @pin && !self.class.formula_pinned?(@full_name)
+      end
+
+      sig { params(verbose: T::Boolean).returns(T::Boolean) }
+      def pin_change_state!(verbose:)
+        return true unless pin_needed?
+
+        puts "Pinning #{@name} formula." if verbose
+        Bundle.brew("pin", "--formula", @full_name, verbose:)
       end
 
       private
@@ -673,33 +759,20 @@ module Homebrew
         Formula[@full_name].keg_only?
       end
 
-      sig { returns(T::Boolean) }
-      def unlinked_and_keg_only?
-        !linked? && keg_only?
-      end
-
-      sig { returns(T::Boolean) }
-      def upgradable?
-        self.class.formula_upgradable?(@full_name)
-      end
-
       sig { returns(T::Array[String]) }
       def conflicts_with
-        @conflicts_with ||= T.let(
-          begin
-            conflicts_with = Set.new
-            conflicts_with += @conflicts_with_arg
+        @conflicts_with ||= begin
+          conflicts_with = Set.new
+          conflicts_with += @conflicts_with_arg
 
-            if (formula = T.cast(self.class.formulae_by_full_name(@full_name),
-                                 T.nilable(T::Hash[Symbol, T.untyped]))) &&
-              (formula_conflicts_with = formula[:conflicts_with])
-              conflicts_with += formula_conflicts_with
-            end
+          if (formula = T.cast(self.class.formulae_by_full_name(@full_name),
+                               T.nilable(T::Hash[Symbol, T.untyped]))) &&
+             (formula_conflicts_with = formula[:conflicts_with])
+            conflicts_with += formula_conflicts_with
+          end
 
-            conflicts_with.to_a
-          end,
-          T.nilable(T::Array[String]),
-        )
+          conflicts_with.to_a
+        end
       end
 
       sig { params(verbose: T::Boolean).returns(T::Boolean) }
@@ -748,7 +821,7 @@ module Homebrew
         upgrade_args << "--force" if force
         with_args = " with #{upgrade_args.join(" ")}" if upgrade_args.present?
         puts "Upgrading #{@name} formula#{with_args}. It is installed but not up-to-date." if verbose
-        unless Bundle.brew("upgrade", "--formula", @name, *upgrade_args, verbose:)
+        unless Bundle.brew("upgrade", "--formula", @full_name, *upgrade_args, verbose:)
           @changed = nil
           return false
         end

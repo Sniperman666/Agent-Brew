@@ -23,6 +23,11 @@ RSpec.describe Homebrew::DevCmd::CaskCi do
       .to raise_error(UsageError, /The `info` operation requires a cask\./)
   end
 
+  it "requires a cask for install" do
+    expect { described_class.new(["install"]).run }
+      .to raise_error(UsageError, /The `install` operation requires a cask\./)
+  end
+
   it "requires a cask for zap-check" do
     expect { described_class.new(["zap-check"]).run }
       .to raise_error(UsageError, /The `zap-check` operation requires a cask\./)
@@ -43,13 +48,13 @@ RSpec.describe Homebrew::DevCmd::CaskCi do
       .to raise_error(UsageError, /Unknown cask CI operation: unknown/)
   end
 
-  it "writes JSON-encoded cask information", :cask, :needs_macos do
+  it "writes JSON-encoded cask information", :cask do
     mktmpdir do |path|
       github_output = path/"github-output"
       ENV["GITHUB_OUTPUT"] = github_output.to_s
       ENV["GITHUB_ENV"] = (path/"github-env").to_s
 
-      described_class.new(["info", cask_path("with-installer-manual").to_s]).run
+      described_class.new(["info", (CoreCaskTap.instance.cask_dir/"with-installer-manual.rb").to_s]).run
 
       expect(github_output.read.lines(chomp: true)).to eq([
         "manual_installer=true",
@@ -59,28 +64,44 @@ RSpec.describe Homebrew::DevCmd::CaskCi do
     end
   end
 
-  it "omits empty environment values", :cask, :needs_macos do
+  it "omits empty environment values", :cask do
     mktmpdir do |path|
       github_env = path/"github-env"
       ENV["GITHUB_OUTPUT"] = (path/"github-output").to_s
       ENV["GITHUB_ENV"] = github_env.to_s
 
-      described_class.new(["info", cask_path("with-installer-manual").to_s]).run
+      described_class.new(["info", (CoreCaskTap.instance.cask_dir/"with-installer-manual.rb").to_s]).run
 
       expect(github_env.read).to be_empty
     end
   end
 
-  it "writes non-empty cask dependencies", :cask, :needs_macos do
+  it "writes non-empty cask dependencies", :cask do
     mktmpdir do |path|
       github_env = path/"github-env"
       ENV["GITHUB_OUTPUT"] = (path/"github-output").to_s
       ENV["GITHUB_ENV"] = github_env.to_s
 
-      described_class.new(["info", cask_path("with-depends-on-cask-multiple").to_s]).run
+      described_class.new(["info", (CoreCaskTap.instance.cask_dir/"with-depends-on-cask-multiple.rb").to_s]).run
 
       expect(github_env.read).to eq("CASK_DEPENDENCIES=local-caffeine local-transmission-zip\n")
     end
+  end
+
+  it "installs a cask from its tap file rather than the API", :cask do
+    allow(Homebrew::API).to receive(:cask_token?) { |token| token == "local-caffeine" }
+
+    described_class.new(["install", (CoreCaskTap.instance.cask_dir/"local-caffeine.rb").to_s]).run
+
+    expect(Cask::Caskroom.path/"local-caffeine/1.2.3").to be_a_directory
+  end
+
+  it "refuses to install an installed cask again", :cask do
+    cask_path = (CoreCaskTap.instance.cask_dir/"local-caffeine.rb").to_s
+    described_class.new(["install", cask_path]).run
+
+    expect { described_class.new(["install", cask_path]).run }
+      .to raise_error(Cask::CaskError, "local-caffeine is already installed.")
   end
 
   it "writes the prefixed system snapshot" do
@@ -97,8 +118,9 @@ RSpec.describe Homebrew::DevCmd::CaskCi do
   end
 
   it "sets Homebrew.failed when check finds errors" do
-    mktmpdir do |path|
-      caskfile = path/"cask-ci-test.rb"
+    mktmpdir do |_path|
+      caskfile = CoreCaskTap.instance.new_cask_path("cask-ci-test")
+      caskfile.dirname.mkpath
       caskfile.write <<~RUBY
         cask "cask-ci-test" do
           version "1.0"
@@ -119,8 +141,9 @@ RSpec.describe Homebrew::DevCmd::CaskCi do
   end
 
   it "leaves Homebrew.failed clear when check finds no errors" do
-    mktmpdir do |path|
-      caskfile = path/"cask-ci-test.rb"
+    mktmpdir do |_path|
+      caskfile = CoreCaskTap.instance.new_cask_path("cask-ci-test")
+      caskfile.dirname.mkpath
       caskfile.write <<~RUBY
         cask "cask-ci-test" do
           version "1.0"
